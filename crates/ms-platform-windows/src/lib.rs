@@ -22,6 +22,42 @@ pub trait VirtualDesktopProvider {
     fn snapshot(&self) -> Result<VirtualDesktopSnapshot, PlatformError>;
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowsBuild {
+    pub major: u32,
+    pub minor: u32,
+    pub build: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VirtualDesktopBackend {
+    Windows10_17763,
+    Windows11_22000,
+    Windows11_22621,
+    Unsupported,
+}
+
+impl VirtualDesktopBackend {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Windows10_17763 => "Windows10_17763",
+            Self::Windows11_22000 => "Windows11_22000",
+            Self::Windows11_22621 => "Windows11_22621",
+            Self::Unsupported => "Unsupported",
+        }
+    }
+}
+
+/// Sélection volontairement conservatrice : un build non catalogué reste non supporté.
+pub const fn select_virtual_desktop_backend(build: WindowsBuild) -> VirtualDesktopBackend {
+    match build.build {
+        17763..=19045 => VirtualDesktopBackend::Windows10_17763,
+        22000 => VirtualDesktopBackend::Windows11_22000,
+        22621 => VirtualDesktopBackend::Windows11_22621,
+        _ => VirtualDesktopBackend::Unsupported,
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct WindowsSnapshotProvider;
 
@@ -157,9 +193,43 @@ fn discover_snapshot() -> Result<Snapshot, PlatformError> {
 
 #[cfg(windows)]
 fn discover_virtual_desktops() -> Result<VirtualDesktopSnapshot, PlatformError> {
-    // L'énumération complète passe par des interfaces qui varient selon le build Windows.
-    // Le provider est isolé pour recevoir une implémentation par build sans contaminer le core.
-    Ok(VirtualDesktopSnapshot::unsupported())
+    let build = detect_windows_build()?;
+    let backend = select_virtual_desktop_backend(build);
+    if backend == VirtualDesktopBackend::Unsupported {
+        return Ok(VirtualDesktopSnapshot::unsupported_with_diagnostic(
+            format!(
+                "build Windows {}.{}.{}, aucun backend virtuel validé",
+                build.major, build.minor, build.build
+            ),
+        ));
+    }
+    Ok(VirtualDesktopSnapshot::unsupported_with_diagnostic(
+        format!(
+            "backend {} sélectionné pour {}.{}.{}, interfaces COM internes non encore validées",
+            backend.label(),
+            build.major,
+            build.minor,
+            build.build
+        ),
+    ))
+}
+
+#[cfg(windows)]
+fn detect_windows_build() -> Result<WindowsBuild, PlatformError> {
+    use windows::Win32::System::SystemInformation::{OSVERSIONINFOEXW, RtlGetVersion};
+    let mut version = OSVERSIONINFOEXW {
+        dwOSVersionInfoSize: std::mem::size_of::<OSVERSIONINFOEXW>() as u32,
+        ..Default::default()
+    };
+    let status = unsafe { RtlGetVersion(&mut version) };
+    if status.0 < 0 {
+        return Err(PlatformError::Win32(status.0 as u32));
+    }
+    Ok(WindowsBuild {
+        major: version.dwMajorVersion,
+        minor: version.dwMinorVersion,
+        build: version.dwBuildNumber,
+    })
 }
 
 #[cfg(not(windows))]
@@ -174,7 +244,10 @@ fn discover_snapshot() -> Result<Snapshot, PlatformError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{VirtualDesktopProvider, WindowsVirtualDesktopProvider, screen_from_geometry};
+    use super::{
+        VirtualDesktopBackend, VirtualDesktopProvider, WindowsBuild, WindowsVirtualDesktopProvider,
+        screen_from_geometry, select_virtual_desktop_backend,
+    };
     use ms_core::SupportStatus;
 
     #[test]
@@ -192,6 +265,34 @@ mod tests {
         assert_eq!(screen.bounds.width, 1200);
         assert_eq!(screen.dpi, 144);
         assert!(!screen.primary);
+    }
+
+    #[test]
+    fn selects_only_catalogued_builds() {
+        assert_eq!(
+            select_virtual_desktop_backend(WindowsBuild {
+                major: 10,
+                minor: 0,
+                build: 17763
+            }),
+            VirtualDesktopBackend::Windows10_17763
+        );
+        assert_eq!(
+            select_virtual_desktop_backend(WindowsBuild {
+                major: 10,
+                minor: 0,
+                build: 22621
+            }),
+            VirtualDesktopBackend::Windows11_22621
+        );
+        assert_eq!(
+            select_virtual_desktop_backend(WindowsBuild {
+                major: 10,
+                minor: 0,
+                build: 22631
+            }),
+            VirtualDesktopBackend::Unsupported
+        );
     }
 
     #[cfg(not(windows))]

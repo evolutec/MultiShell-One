@@ -132,6 +132,7 @@ pub struct VirtualDesktopSnapshot {
     pub status: SupportStatus,
     pub desktops: Vec<VirtualDesktop>,
     pub current_desktop: Option<Id>,
+    pub diagnostic: Option<String>,
 }
 
 impl VirtualDesktopSnapshot {
@@ -140,6 +141,14 @@ impl VirtualDesktopSnapshot {
             status: SupportStatus::Unsupported,
             desktops: Vec::new(),
             current_desktop: None,
+            diagnostic: None,
+        }
+    }
+
+    pub fn unsupported_with_diagnostic(message: impl Into<String>) -> Self {
+        Self {
+            diagnostic: Some(message.into()),
+            ..Self::unsupported()
         }
     }
 }

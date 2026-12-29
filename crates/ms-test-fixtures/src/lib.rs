@@ -85,6 +85,7 @@ pub fn multi_screen_snapshot() -> Snapshot {
                 ordinal: 0,
             }],
             current_desktop: Some(Id::from_u128(20)),
+            diagnostic: None,
         },
         capabilities: Capabilities {
             monitor_enumeration: true,
