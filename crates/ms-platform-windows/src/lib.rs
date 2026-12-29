@@ -1039,7 +1039,7 @@ impl FlyoutWindowHost {
     pub fn hide(&mut self) {
         use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
         unsafe {
-            ShowWindow(self.hwnd, SW_HIDE);
+            let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
         self.visible = false;
     }
