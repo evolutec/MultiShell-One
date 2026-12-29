@@ -50,7 +50,7 @@ impl ShellApplyProvider for WindowsShellApplyProvider {
         &mut self,
         operation: &ApplyOperation,
         profile: &Profile,
-        _snapshot: &Snapshot,
+        snapshot: &Snapshot,
     ) -> Result<(), PlatformError> {
         let element = operation_element(profile, operation).ok_or_else(|| {
             PlatformError::MutationUnsupported(format!(
@@ -66,6 +66,14 @@ impl ShellApplyProvider for WindowsShellApplyProvider {
                 set_wallpaper(&path)?;
                 self.previous_wallpaper = Some(previous);
                 Ok(())
+            }
+            ApplyOperation::ConfigureTaskbar { .. }
+            | ApplyOperation::ConfigureSurfaceTaskbar { .. } => {
+                validate_taskbar_preconditions(operation, profile, snapshot)?;
+                Err(PlatformError::MutationUnsupported(
+                    "mutation taskbar Explorer/AppBar non implémentée par le provider initial"
+                        .into(),
+                ))
             }
             ApplyOperation::SetSurfaceWallpaper { .. } => Err(PlatformError::MutationUnsupported(
                 "wallpaper par bureau virtuel/écran non supporté par ce provider".into(),
@@ -94,6 +102,48 @@ impl ShellApplyProvider for WindowsShellApplyProvider {
         })?;
         set_wallpaper(&previous)
     }
+}
+
+pub fn validate_taskbar_preconditions(
+    operation: &ApplyOperation,
+    profile: &Profile,
+    snapshot: &Snapshot,
+) -> Result<(), PlatformError> {
+    if !snapshot.capabilities.monitor_enumeration || snapshot.screens.is_empty() {
+        return Err(PlatformError::MutationUnsupported(
+            "le snapshot ne confirme pas l'énumération des moniteurs".into(),
+        ));
+    }
+    if let Some((desktop_id, screen_id)) = operation.surface_target() {
+        if !profile
+            .desktops
+            .iter()
+            .any(|desktop| desktop.id == desktop_id)
+        {
+            return Err(PlatformError::MutationUnsupported(
+                "le bureau virtuel ciblé n'existe pas dans le profil".into(),
+            ));
+        }
+        if !profile.screens.iter().any(|screen| screen.id == screen_id)
+            || !snapshot.screens.iter().any(|screen| screen.id == screen_id)
+        {
+            return Err(PlatformError::MutationUnsupported(
+                "l'écran ciblé n'est pas présent dans le profil et le snapshot".into(),
+            ));
+        }
+        if snapshot.virtual_desktops.status != SupportStatus::Available
+            || !snapshot
+                .virtual_desktops
+                .desktops
+                .iter()
+                .any(|desktop| desktop.id == desktop_id)
+        {
+            return Err(PlatformError::MutationUnsupported(
+                "le snapshot ne valide pas le bureau virtuel ciblé".into(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn operation_element<'a>(profile: &'a Profile, operation: &ApplyOperation) -> Option<&'a Element> {
