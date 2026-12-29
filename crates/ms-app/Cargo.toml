@@ -11,3 +11,4 @@ ms-platform-windows.workspace = true
 ms-ui.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
+thiserror.workspace = true

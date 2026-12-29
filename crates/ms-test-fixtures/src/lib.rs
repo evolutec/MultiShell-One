@@ -46,3 +46,38 @@ pub fn empty_snapshot() -> Snapshot {
         capabilities: Capabilities::default(),
     }
 }
+
+pub fn secondary_screen() -> Screen {
+    Screen {
+        id: Id::from_u128(11),
+        device_path: "fixture://DISPLAY2".into(),
+        edid_fingerprint: Some("fixture-edid-2".into()),
+        name: "Fixture Portrait".into(),
+        bounds: Rect {
+            x: -1200,
+            y: 0,
+            width: 1200,
+            height: 1920,
+        },
+        work_area: Rect {
+            x: -1200,
+            y: 0,
+            width: 1200,
+            height: 1880,
+        },
+        dpi: 144,
+        primary: false,
+    }
+}
+
+pub fn multi_screen_snapshot() -> Snapshot {
+    Snapshot {
+        captured_at: "fixture-multi-screen".into(),
+        screens: vec![primary_screen(), secondary_screen()],
+        capabilities: Capabilities {
+            virtual_desktops: true,
+            dwm_thumbnails: true,
+            ..Capabilities::default()
+        },
+    }
+}

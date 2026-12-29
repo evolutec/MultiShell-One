@@ -2,10 +2,12 @@
 //! Aucun type de ce crate ne dépend de Windows ou d'un toolkit graphique.
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use serde_json::Value;
+use std::collections::{BTreeMap, HashSet};
 use thiserror::Error;
 
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
+const LEGACY_SCHEMA_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Id(u128);
@@ -34,6 +36,9 @@ impl Rect {
             && x < self.x + self.width as i32
             && y < self.y + self.height as i32
     }
+    pub fn is_valid(&self) -> bool {
+        self.width > 0 && self.height > 0
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,7 +64,7 @@ pub enum ElementKind {
     PluginApp,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Element {
     pub id: Id,
     pub kind: ElementKind,
@@ -80,6 +85,33 @@ pub struct Screen {
     pub primary: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScreenMatch {
+    DevicePath,
+    EdidFingerprint,
+    StableId,
+    Geometry,
+    NoMatch,
+}
+
+impl Screen {
+    pub fn match_quality(&self, observed: &Self) -> ScreenMatch {
+        if !self.device_path.is_empty() && self.device_path == observed.device_path {
+            return ScreenMatch::DevicePath;
+        }
+        if self.edid_fingerprint.is_some() && self.edid_fingerprint == observed.edid_fingerprint {
+            return ScreenMatch::EdidFingerprint;
+        }
+        if self.id == observed.id {
+            return ScreenMatch::StableId;
+        }
+        if self.bounds == observed.bounds && self.dpi == observed.dpi {
+            return ScreenMatch::Geometry;
+        }
+        ScreenMatch::NoMatch
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VirtualDesktop {
     pub id: Id,
@@ -87,7 +119,7 @@ pub struct VirtualDesktop {
     pub ordinal: u32,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Profile {
     pub id: Id,
     pub name: String,
@@ -96,7 +128,7 @@ pub struct Profile {
     pub elements: Vec<Element>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SettingsDocument {
     pub schema_version: u32,
     pub active_profile: Id,
@@ -133,18 +165,76 @@ pub struct ApplyPlan {
     pub operations: Vec<ApplyOperation>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Command {
+    SetElementEnabled {
+        profile_id: Id,
+        element_id: Id,
+        enabled: bool,
+    },
+    SetTaskbarStyle {
+        profile_id: Id,
+        element_id: Id,
+        style: TaskbarStyle,
+    },
+    SelectProfile {
+        profile_id: Id,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Event {
+    ElementEnabledChanged {
+        profile_id: Id,
+        element_id: Id,
+        enabled: bool,
+    },
+    TaskbarStyleChanged {
+        profile_id: Id,
+        element_id: Id,
+        style: TaskbarStyle,
+    },
+    ActiveProfileChanged {
+        profile_id: Id,
+    },
+}
+
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ValidationError {
     #[error("le document utilise le schéma {actual}, attendu {expected}")]
     UnsupportedSchema { actual: u32, expected: u32 },
+    #[error("le document ne contient aucun profil")]
+    NoProfile,
     #[error("le profil doit contenir au moins un bureau virtuel")]
     NoVirtualDesktop,
     #[error("le profil doit contenir au moins un écran")]
     NoScreen,
+    #[error("le profil actif est introuvable")]
+    ActiveProfileMissing,
     #[error("identifiant dupliqué: {0:?}")]
     DuplicateId(Id),
     #[error("le DPI de l'écran {0:?} est invalide")]
     InvalidDpi(Id),
+    #[error("la géométrie de l'écran {0:?} est invalide")]
+    InvalidGeometry(Id),
+    #[error("le nom du profil ou du bureau est vide")]
+    EmptyName,
+    #[error("l'élément {element_id:?} est introuvable dans le profil {profile_id:?}")]
+    ElementMissing { profile_id: Id, element_id: Id },
+    #[error("le profil {0:?} est introuvable")]
+    ProfileMissing(Id),
+    #[error("l'élément {0:?} n'est pas une taskbar")]
+    NotATaskbar(Id),
+}
+
+#[derive(Debug, Error)]
+pub enum MigrationError {
+    #[error("JSON invalide: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("schéma source non supporté: {0}")]
+    UnsupportedSchema(u32),
+    #[error("document migré invalide: {0}")]
+    Invalid(#[from] ValidationError),
 }
 
 impl SettingsDocument {
@@ -155,17 +245,38 @@ impl SettingsDocument {
                 expected: SCHEMA_VERSION,
             });
         }
-        let mut ids = std::collections::HashSet::new();
+        if self.profiles.is_empty() {
+            return Err(ValidationError::NoProfile);
+        }
+        if !self
+            .profiles
+            .iter()
+            .any(|profile| profile.id == self.active_profile)
+        {
+            return Err(ValidationError::ActiveProfileMissing);
+        }
+        let mut ids = HashSet::new();
         for profile in &self.profiles {
+            if profile.name.trim().is_empty() {
+                return Err(ValidationError::EmptyName);
+            }
             if profile.desktops.is_empty() {
                 return Err(ValidationError::NoVirtualDesktop);
             }
             if profile.screens.is_empty() {
                 return Err(ValidationError::NoScreen);
             }
+            for desktop in &profile.desktops {
+                if desktop.name.trim().is_empty() {
+                    return Err(ValidationError::EmptyName);
+                }
+            }
             for screen in &profile.screens {
                 if screen.dpi == 0 {
                     return Err(ValidationError::InvalidDpi(screen.id));
+                }
+                if !screen.bounds.is_valid() || !screen.work_area.is_valid() {
+                    return Err(ValidationError::InvalidGeometry(screen.id));
                 }
             }
             for id in profile
@@ -187,9 +298,78 @@ impl SettingsDocument {
         self.profiles.iter().find(|p| p.id == self.active_profile)
     }
 
+    pub fn apply_command(&mut self, command: Command) -> Result<Event, ValidationError> {
+        match command {
+            Command::SelectProfile { profile_id } => {
+                if !self.profiles.iter().any(|profile| profile.id == profile_id) {
+                    return Err(ValidationError::ProfileMissing(profile_id));
+                }
+                self.active_profile = profile_id;
+                Ok(Event::ActiveProfileChanged { profile_id })
+            }
+            Command::SetElementEnabled {
+                profile_id,
+                element_id,
+                enabled,
+            } => {
+                let profile = self
+                    .profiles
+                    .iter_mut()
+                    .find(|profile| profile.id == profile_id)
+                    .ok_or(ValidationError::ProfileMissing(profile_id))?;
+                let element = profile
+                    .elements
+                    .iter_mut()
+                    .find(|element| element.id == element_id)
+                    .ok_or(ValidationError::ElementMissing {
+                        profile_id,
+                        element_id,
+                    })?;
+                element.enabled = enabled;
+                Ok(Event::ElementEnabledChanged {
+                    profile_id,
+                    element_id,
+                    enabled,
+                })
+            }
+            Command::SetTaskbarStyle {
+                profile_id,
+                element_id,
+                style,
+            } => {
+                let profile = self
+                    .profiles
+                    .iter_mut()
+                    .find(|profile| profile.id == profile_id)
+                    .ok_or(ValidationError::ProfileMissing(profile_id))?;
+                let element = profile
+                    .elements
+                    .iter_mut()
+                    .find(|element| element.id == element_id)
+                    .ok_or(ValidationError::ElementMissing {
+                        profile_id,
+                        element_id,
+                    })?;
+                if !matches!(element.kind, ElementKind::Taskbar { .. }) {
+                    return Err(ValidationError::NotATaskbar(element_id));
+                }
+                element.kind = ElementKind::Taskbar {
+                    style: style.clone(),
+                };
+                Ok(Event::TaskbarStyleChanged {
+                    profile_id,
+                    element_id,
+                    style,
+                })
+            }
+        }
+    }
+
     pub fn build_apply_plan(&self, snapshot: Snapshot) -> Result<ApplyPlan, ValidationError> {
         self.validate()?;
-        let profile = self.active_profile().ok_or(ValidationError::NoScreen)?;
+        let profile = self
+            .active_profile()
+            .ok_or(ValidationError::ActiveProfileMissing)?;
         let mut operations = profile
             .elements
             .iter()
@@ -215,9 +395,30 @@ impl SettingsDocument {
     }
 }
 
+/// Migre un document JSON de la version 1 vers la version courante.
+/// La fonction retourne un JSON canonique validé et ne modifie jamais l'entrée.
+pub fn migrate_json(input: &str) -> Result<String, MigrationError> {
+    let mut value: Value = serde_json::from_str(input)?;
+    let version = value
+        .get("schema_version")
+        .and_then(Value::as_u64)
+        .unwrap_or(LEGACY_SCHEMA_VERSION as u64) as u32;
+    match version {
+        LEGACY_SCHEMA_VERSION => {
+            value["schema_version"] = Value::from(SCHEMA_VERSION);
+        }
+        SCHEMA_VERSION => {}
+        other => return Err(MigrationError::UnsupportedSchema(other)),
+    }
+    let document: SettingsDocument = serde_json::from_value(value)?;
+    document.validate()?;
+    Ok(serde_json::to_string_pretty(&document)?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
     fn sample() -> SettingsDocument {
         let screen = Screen {
             id: Id::from_u128(2),
@@ -255,10 +456,12 @@ mod tests {
             }],
         }
     }
+
     #[test]
     fn validates_minimal_profile() {
         assert!(sample().validate().is_ok());
     }
+
     #[test]
     fn plans_are_deterministic() {
         let doc = sample();
@@ -272,6 +475,54 @@ mod tests {
                 .unwrap()
                 .precondition_snapshot,
             snap
+        );
+    }
+
+    #[test]
+    fn migrates_schema_one() {
+        let mut value = serde_json::to_value(sample()).unwrap();
+        value["schema_version"] = Value::from(LEGACY_SCHEMA_VERSION);
+        let migrated = migrate_json(&serde_json::to_string(&value).unwrap()).unwrap();
+        assert_eq!(
+            serde_json::from_str::<SettingsDocument>(&migrated)
+                .unwrap()
+                .schema_version,
+            SCHEMA_VERSION
+        );
+    }
+
+    #[test]
+    fn applies_taskbar_command() {
+        let mut doc = sample();
+        let profile = doc.profiles.first_mut().unwrap();
+        profile.elements.push(Element {
+            id: Id::from_u128(4),
+            kind: ElementKind::Taskbar {
+                style: TaskbarStyle::Classic,
+            },
+            bounds: Rect {
+                x: 0,
+                y: 1000,
+                width: 1920,
+                height: 80,
+            },
+            enabled: true,
+            properties: BTreeMap::new(),
+        });
+        let event = doc
+            .apply_command(Command::SetTaskbarStyle {
+                profile_id: Id::from_u128(1),
+                element_id: Id::from_u128(4),
+                style: TaskbarStyle::NotchedPill,
+            })
+            .unwrap();
+        assert_eq!(
+            event,
+            Event::TaskbarStyleChanged {
+                profile_id: Id::from_u128(1),
+                element_id: Id::from_u128(4),
+                style: TaskbarStyle::NotchedPill
+            }
         );
     }
 }
