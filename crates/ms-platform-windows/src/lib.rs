@@ -146,6 +146,125 @@ pub fn validate_taskbar_preconditions(
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppBarEdge {
+    Left,
+    Top,
+    Right,
+    Bottom,
+}
+
+pub fn plan_appbar_reservation(screen: &Screen, edge: AppBarEdge, thickness: u32) -> Rect {
+    let thickness = thickness.min(match edge {
+        AppBarEdge::Left | AppBarEdge::Right => screen.work_area.width,
+        AppBarEdge::Top | AppBarEdge::Bottom => screen.work_area.height,
+    });
+    match edge {
+        AppBarEdge::Left => Rect {
+            x: screen.work_area.x,
+            y: screen.work_area.y,
+            width: thickness,
+            height: screen.work_area.height,
+        },
+        AppBarEdge::Top => Rect {
+            x: screen.work_area.x,
+            y: screen.work_area.y,
+            width: screen.work_area.width,
+            height: thickness,
+        },
+        AppBarEdge::Right => Rect {
+            x: screen.work_area.x + screen.work_area.width as i32 - thickness as i32,
+            y: screen.work_area.y,
+            width: thickness,
+            height: screen.work_area.height,
+        },
+        AppBarEdge::Bottom => Rect {
+            x: screen.work_area.x,
+            y: screen.work_area.y + screen.work_area.height as i32 - thickness as i32,
+            width: screen.work_area.width,
+            height: thickness,
+        },
+    }
+}
+
+#[cfg(windows)]
+pub struct AppBarRegistration {
+    hwnd: windows::Win32::Foundation::HWND,
+    edge: AppBarEdge,
+    callback_message: u32,
+    registered: bool,
+}
+
+#[cfg(windows)]
+impl AppBarRegistration {
+    pub fn new(
+        hwnd: windows::Win32::Foundation::HWND,
+        edge: AppBarEdge,
+        callback_message: u32,
+    ) -> Self {
+        Self {
+            hwnd,
+            edge,
+            callback_message,
+            registered: false,
+        }
+    }
+
+    pub fn register(&mut self, reservation: Rect) -> Result<(), PlatformError> {
+        use windows::Win32::Foundation::{LPARAM, RECT};
+        use windows::Win32::UI::Shell::{
+            ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_NEW, ABM_QUERYPOS, ABM_SETPOS,
+            APPBARDATA, SHAppBarMessage,
+        };
+        let mut data = APPBARDATA {
+            cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+            hWnd: self.hwnd,
+            uCallbackMessage: self.callback_message,
+            uEdge: match self.edge {
+                AppBarEdge::Left => ABE_LEFT,
+                AppBarEdge::Top => ABE_TOP,
+                AppBarEdge::Right => ABE_RIGHT,
+                AppBarEdge::Bottom => ABE_BOTTOM,
+            },
+            rc: RECT {
+                left: reservation.x,
+                top: reservation.y,
+                right: reservation.x + reservation.width as i32,
+                bottom: reservation.y + reservation.height as i32,
+            },
+            lParam: LPARAM(0),
+        };
+        if unsafe { SHAppBarMessage(ABM_NEW, &mut data) } == 0 {
+            return Err(PlatformError::Win32(0));
+        }
+        self.registered = true;
+        if unsafe { SHAppBarMessage(ABM_QUERYPOS, &mut data) } == 0
+            || unsafe { SHAppBarMessage(ABM_SETPOS, &mut data) } == 0
+        {
+            let _ = self.remove();
+            return Err(PlatformError::Win32(0));
+        }
+        Ok(())
+    }
+
+    pub fn remove(&mut self) -> Result<(), PlatformError> {
+        if !self.registered {
+            return Ok(());
+        }
+        use windows::Win32::UI::Shell::{ABM_REMOVE, APPBARDATA, SHAppBarMessage};
+        let mut data = APPBARDATA {
+            cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+            hWnd: self.hwnd,
+            ..Default::default()
+        };
+        if unsafe { SHAppBarMessage(ABM_REMOVE, &mut data) } == 0 {
+            return Err(PlatformError::Win32(0));
+        }
+        self.registered = false;
+        Ok(())
+    }
+}
+
 fn operation_element<'a>(profile: &'a Profile, operation: &ApplyOperation) -> Option<&'a Element> {
     let elements = operation
         .surface_target()
@@ -537,8 +656,9 @@ fn discover_snapshot() -> Result<Snapshot, PlatformError> {
 #[cfg(test)]
 mod tests {
     use super::{
-        VirtualDesktopBackend, VirtualDesktopProvider, WindowsBuild, WindowsVirtualDesktopProvider,
-        screen_from_geometry, select_virtual_desktop_backend, validated_virtual_desktop_status,
+        AppBarEdge, VirtualDesktopBackend, VirtualDesktopProvider, WindowsBuild,
+        WindowsVirtualDesktopProvider, plan_appbar_reservation, screen_from_geometry,
+        select_virtual_desktop_backend, validated_virtual_desktop_status,
     };
     use ms_core::SupportStatus;
 
@@ -557,6 +677,24 @@ mod tests {
         assert_eq!(screen.bounds.width, 1200);
         assert_eq!(screen.dpi, 144);
         assert!(!screen.primary);
+    }
+
+    #[test]
+    fn plans_bottom_appbar_without_losing_negative_screen_origin() {
+        let screen = screen_from_geometry(
+            1,
+            "fixture://DISPLAY2".into(),
+            "Portrait".into(),
+            (-1200, 0, 0, 1920),
+            (-1200, 0, 0, 1880),
+            144,
+            false,
+        );
+        let reservation = plan_appbar_reservation(&screen, AppBarEdge::Bottom, 64);
+        assert_eq!(reservation.x, -1200);
+        assert_eq!(reservation.y, 1816);
+        assert_eq!(reservation.width, 1200);
+        assert_eq!(reservation.height, 64);
     }
 
     #[test]
