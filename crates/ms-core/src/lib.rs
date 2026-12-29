@@ -224,6 +224,20 @@ pub enum Command {
         element_id: Id,
         style: TaskbarStyle,
     },
+    SetSurfaceElementEnabled {
+        profile_id: Id,
+        desktop_id: Id,
+        screen_id: Id,
+        element_id: Id,
+        enabled: bool,
+    },
+    SetSurfaceTaskbarStyle {
+        profile_id: Id,
+        desktop_id: Id,
+        screen_id: Id,
+        element_id: Id,
+        style: TaskbarStyle,
+    },
     SelectProfile {
         profile_id: Id,
     },
@@ -238,6 +252,20 @@ pub enum Event {
     },
     TaskbarStyleChanged {
         profile_id: Id,
+        element_id: Id,
+        style: TaskbarStyle,
+    },
+    SurfaceElementEnabledChanged {
+        profile_id: Id,
+        desktop_id: Id,
+        screen_id: Id,
+        element_id: Id,
+        enabled: bool,
+    },
+    SurfaceTaskbarStyleChanged {
+        profile_id: Id,
+        desktop_id: Id,
+        screen_id: Id,
         element_id: Id,
         style: TaskbarStyle,
     },
@@ -357,15 +385,17 @@ impl SettingsDocument {
                 .map(|v| v.id)
                 .chain(profile.screens.iter().map(|s| s.id))
                 .chain(profile.elements.iter().map(|e| e.id))
-                .chain(
-                    profile
-                        .surfaces
-                        .iter()
-                        .flat_map(|surface| surface.elements.iter().map(|element| element.id)),
-                )
             {
                 if !ids.insert(id) {
                     return Err(ValidationError::DuplicateId(id));
+                }
+            }
+            for surface in &profile.surfaces {
+                let mut surface_ids = HashSet::new();
+                for element in &surface.elements {
+                    if !surface_ids.insert(element.id) {
+                        return Err(ValidationError::DuplicateId(element.id));
+                    }
                 }
             }
         }
@@ -374,6 +404,38 @@ impl SettingsDocument {
 
     pub fn active_profile(&self) -> Option<&Profile> {
         self.profiles.iter().find(|p| p.id == self.active_profile)
+    }
+
+    fn surface_elements_mut(
+        profile: &mut Profile,
+        desktop_id: Id,
+        screen_id: Id,
+    ) -> Result<&mut Vec<Element>, ValidationError> {
+        if !profile
+            .desktops
+            .iter()
+            .any(|desktop| desktop.id == desktop_id)
+            || !profile.screens.iter().any(|screen| screen.id == screen_id)
+        {
+            return Err(ValidationError::SurfaceReferenceMissing);
+        }
+        if !profile
+            .surfaces
+            .iter()
+            .any(|surface| surface.desktop_id == desktop_id && surface.screen_id == screen_id)
+        {
+            profile.surfaces.push(SurfaceConfig {
+                desktop_id,
+                screen_id,
+                elements: profile.elements.clone(),
+            });
+        }
+        Ok(&mut profile
+            .surfaces
+            .iter_mut()
+            .find(|surface| surface.desktop_id == desktop_id && surface.screen_id == screen_id)
+            .expect("surface créée ou déjà présente")
+            .elements)
     }
 
     pub fn apply_command(&mut self, command: Command) -> Result<Event, ValidationError> {
@@ -436,6 +498,67 @@ impl SettingsDocument {
                 };
                 Ok(Event::TaskbarStyleChanged {
                     profile_id,
+                    element_id,
+                    style,
+                })
+            }
+            Command::SetSurfaceElementEnabled {
+                profile_id,
+                desktop_id,
+                screen_id,
+                element_id,
+                enabled,
+            } => {
+                let profile = self
+                    .profiles
+                    .iter_mut()
+                    .find(|profile| profile.id == profile_id)
+                    .ok_or(ValidationError::ProfileMissing(profile_id))?;
+                let element = Self::surface_elements_mut(profile, desktop_id, screen_id)?
+                    .iter_mut()
+                    .find(|element| element.id == element_id)
+                    .ok_or(ValidationError::ElementMissing {
+                        profile_id,
+                        element_id,
+                    })?;
+                element.enabled = enabled;
+                Ok(Event::SurfaceElementEnabledChanged {
+                    profile_id,
+                    desktop_id,
+                    screen_id,
+                    element_id,
+                    enabled,
+                })
+            }
+            Command::SetSurfaceTaskbarStyle {
+                profile_id,
+                desktop_id,
+                screen_id,
+                element_id,
+                style,
+            } => {
+                let profile = self
+                    .profiles
+                    .iter_mut()
+                    .find(|profile| profile.id == profile_id)
+                    .ok_or(ValidationError::ProfileMissing(profile_id))?;
+                let element = Self::surface_elements_mut(profile, desktop_id, screen_id)?
+                    .iter_mut()
+                    .find(|element| element.id == element_id)
+                    .ok_or(ValidationError::ElementMissing {
+                        profile_id,
+                        element_id,
+                    })?;
+                if !matches!(element.kind, ElementKind::Taskbar { .. }) {
+                    return Err(ValidationError::NotATaskbar(element_id));
+                }
+                element.kind = ElementKind::Taskbar {
+                    style: style.clone(),
+                };
+                Ok(Event::SurfaceTaskbarStyleChanged {
+                    profile_id,
+                    desktop_id,
+                    screen_id,
                     element_id,
                     style,
                 })
@@ -614,5 +737,80 @@ mod tests {
                 style: TaskbarStyle::NotchedPill
             }
         );
+    }
+
+    #[test]
+    fn surface_commands_clone_fallback_without_mutating_other_surfaces() {
+        let mut doc = sample();
+        let profile = doc.profiles.first_mut().unwrap();
+        profile.elements.push(Element {
+            id: Id::from_u128(4),
+            kind: ElementKind::Taskbar {
+                style: TaskbarStyle::Classic,
+            },
+            bounds: Rect {
+                x: 0,
+                y: 1000,
+                width: 1920,
+                height: 80,
+            },
+            enabled: true,
+            properties: BTreeMap::new(),
+        });
+        let desktop_id = Id::from_u128(3);
+        let screen_id = Id::from_u128(2);
+        let event = doc
+            .apply_command(Command::SetSurfaceTaskbarStyle {
+                profile_id: Id::from_u128(1),
+                desktop_id,
+                screen_id,
+                element_id: Id::from_u128(4),
+                style: TaskbarStyle::NotchedPill,
+            })
+            .unwrap();
+        assert_eq!(
+            event,
+            Event::SurfaceTaskbarStyleChanged {
+                profile_id: Id::from_u128(1),
+                desktop_id,
+                screen_id,
+                element_id: Id::from_u128(4),
+                style: TaskbarStyle::NotchedPill,
+            }
+        );
+        assert!(matches!(
+            doc.profiles[0].elements[0].kind,
+            ElementKind::Taskbar {
+                style: TaskbarStyle::Classic
+            }
+        ));
+        assert!(matches!(
+            doc.profiles[0].surfaces[0].elements[0].kind,
+            ElementKind::Taskbar {
+                style: TaskbarStyle::NotchedPill
+            }
+        ));
+
+        let event = doc
+            .apply_command(Command::SetSurfaceElementEnabled {
+                profile_id: Id::from_u128(1),
+                desktop_id,
+                screen_id,
+                element_id: Id::from_u128(4),
+                enabled: false,
+            })
+            .unwrap();
+        assert_eq!(
+            event,
+            Event::SurfaceElementEnabledChanged {
+                profile_id: Id::from_u128(1),
+                desktop_id,
+                screen_id,
+                element_id: Id::from_u128(4),
+                enabled: false,
+            }
+        );
+        assert!(!doc.profiles[0].surfaces[0].elements[0].enabled);
+        assert!(doc.profiles[0].elements[0].enabled);
     }
 }
