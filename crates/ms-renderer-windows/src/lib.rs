@@ -18,20 +18,32 @@ pub enum RendererError {
 #[cfg(windows)]
 mod windows_renderer {
     use super::RendererError;
-    use ms_core::{Rect, TaskbarStyle};
-    use ms_ui::{PreviewDrawCommand, PreviewRenderScene, PreviewVisualKind, Rgba};
-    use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+    use ms_core::{Profile, Rect, TaskbarStyle};
+    use ms_ui::{
+        PreviewDrawCommand, PreviewModel, PreviewRenderScene, PreviewVisualKind, Rgba,
+        SettingsNavigation, VirtualDesktopPreview,
+    };
+    use windows::Win32::Foundation::{COLORREF, GENERIC_READ, HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows::Win32::Graphics::Gdi::{
-        BITMAP, BeginPaint, CreateCompatibleDC, CreateSolidBrush, DeleteDC, DeleteObject, EndPaint,
+        BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, CreateCompatibleDC,
+        CreateDIBSection, CreateSolidBrush, DIB_RGB_COLORS, DeleteDC, DeleteObject, EndPaint,
         FillRect, FrameRect, GetObjectW, HBITMAP, HDC, HGDIOBJ, PAINTSTRUCT, SRCCOPY, SelectObject,
         StretchBlt,
     };
+    use windows::Win32::Graphics::Imaging::IWICImagingFactory;
+    use windows::Win32::Graphics::Imaging::{
+        CLSID_WICImagingFactory, GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone,
+        WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnLoad,
+    };
+    use windows::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+    };
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetWindowLongPtrW,
-        IMAGE_BITMAP, LR_CREATEDIBSECTION, LR_LOADFROMFILE, LoadImageW, PostMessageW,
-        RegisterClassW, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowLongPtrW,
-        SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WM_LBUTTONDOWN, WM_NCDESTROY, WM_PAINT,
-        WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
+        GetWindowLongPtrW, MSG, PM_REMOVE, PeekMessageW, PostMessageW, RegisterClassW, SW_HIDE,
+        SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+        WINDOW_EX_STYLE, WM_LBUTTONDOWN, WM_NCDESTROY, WM_PAINT, WNDCLASSW, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW, WS_POPUP,
     };
     use windows::core::PCWSTR;
 
@@ -185,6 +197,74 @@ mod windows_renderer {
             unsafe {
                 let _ = DestroyWindow(self.hwnd);
             }
+        }
+    }
+
+    pub struct SettingsPreviewController {
+        profile: Profile,
+        preview: VirtualDesktopPreview,
+        model: PreviewModel,
+        window: SettingsPreviewWindow,
+        pending_navigation: Option<SettingsNavigation>,
+    }
+
+    impl SettingsPreviewController {
+        pub fn create(
+            profile: Profile,
+            preview: VirtualDesktopPreview,
+            width: u32,
+            height: u32,
+        ) -> Result<Self, RendererError> {
+            let model = PreviewModel::default();
+            let scene = model.render_scene(&profile, &preview);
+            Ok(Self {
+                profile,
+                preview,
+                model,
+                window: SettingsPreviewWindow::create(scene, width, height)?,
+                pending_navigation: None,
+            })
+        }
+
+        pub fn window(&self) -> &SettingsPreviewWindow {
+            &self.window
+        }
+
+        pub fn show(&self) {
+            self.window.show();
+        }
+
+        pub fn pump_messages(&mut self) -> bool {
+            let mut message = MSG::default();
+            loop {
+                let has_message =
+                    unsafe { PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() };
+                if !has_message {
+                    break;
+                }
+                if message.message == windows::Win32::UI::WindowsAndMessaging::WM_QUIT {
+                    return false;
+                }
+                unsafe {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::TranslateMessage(&message);
+                    let _ = DispatchMessageW(&message);
+                }
+            }
+            if let Some((x, y)) = self.window.take_click() {
+                if let Some(navigation) =
+                    self.model
+                        .activate_visual(&self.profile, &self.preview, x, y)
+                {
+                    self.window
+                        .update_scene(self.model.render_scene(&self.profile, &self.preview));
+                    self.pending_navigation = Some(navigation);
+                }
+            }
+            true
+        }
+
+        pub fn take_navigation(&mut self) -> Option<SettingsNavigation> {
+            self.pending_navigation.take()
         }
     }
 
@@ -347,22 +427,9 @@ mod windows_renderer {
     }
 
     unsafe fn paint_bitmap(hdc: HDC, rect: Rect, path: &str) -> bool {
-        let mut wide: Vec<u16> = path.encode_utf16().collect();
-        wide.push(0);
-        let loaded = unsafe {
-            LoadImageW(
-                None,
-                PCWSTR(wide.as_ptr()),
-                IMAGE_BITMAP,
-                0,
-                0,
-                LR_LOADFROMFILE | LR_CREATEDIBSECTION,
-            )
-        };
-        let Ok(handle) = loaded else {
+        let Some(bitmap) = (unsafe { load_wic_bitmap(path) }) else {
             return false;
         };
-        let bitmap = HBITMAP(handle.0);
         let source = unsafe { CreateCompatibleDC(Some(hdc)) };
         if source.is_invalid() {
             unsafe {
@@ -404,13 +471,85 @@ mod windows_renderer {
         valid
     }
 
+    unsafe fn load_wic_bitmap(path: &str) -> Option<HBITMAP> {
+        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        let factory: IWICImagingFactory =
+            unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()? };
+        let mut wide: Vec<u16> = path.encode_utf16().collect();
+        wide.push(0);
+        let decoder = unsafe {
+            factory
+                .CreateDecoderFromFilename(
+                    PCWSTR(wide.as_ptr()),
+                    None,
+                    GENERIC_READ,
+                    WICDecodeMetadataCacheOnLoad,
+                )
+                .ok()?
+        };
+        let frame = unsafe { decoder.GetFrame(0).ok()? };
+        let converter = unsafe { factory.CreateFormatConverter().ok()? };
+        unsafe {
+            converter
+                .Initialize(
+                    &frame,
+                    &GUID_WICPixelFormat32bppBGRA,
+                    WICBitmapDitherTypeNone,
+                    None,
+                    0.0,
+                    WICBitmapPaletteTypeCustom,
+                )
+                .ok()?;
+        }
+        let mut width = 0u32;
+        let mut height = 0u32;
+        unsafe {
+            converter.GetSize(&mut width, &mut height).ok()?;
+        }
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let stride = width.checked_mul(4)?;
+        let mut pixels = vec![0u8; stride.checked_mul(height)? as usize];
+        unsafe {
+            converter
+                .CopyPixels(std::ptr::null(), stride, &mut pixels)
+                .ok()?;
+        }
+        let mut info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width as i32,
+                biHeight: -(height as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits = std::ptr::null_mut();
+        let bitmap =
+            unsafe { CreateDIBSection(None, &mut info, DIB_RGB_COLORS, &mut bits, None, 0).ok()? };
+        if bits.is_null() {
+            unsafe {
+                let _ = DeleteObject(HGDIOBJ(bitmap.0));
+            }
+            return None;
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(pixels.as_ptr(), bits.cast(), pixels.len());
+        }
+        Some(bitmap)
+    }
+
     fn to_colorref(color: Rgba) -> COLORREF {
         COLORREF(u32::from(color.0) | (u32::from(color.1) << 8) | (u32::from(color.2) << 16))
     }
 }
 
 #[cfg(windows)]
-pub use windows_renderer::SettingsPreviewWindow;
+pub use windows_renderer::{SettingsPreviewController, SettingsPreviewWindow};
 
 #[cfg(not(windows))]
 pub struct SettingsPreviewWindow;
