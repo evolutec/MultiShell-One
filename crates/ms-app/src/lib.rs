@@ -3,9 +3,9 @@
 use ms_core::{
     ApplyOperation, ApplyPlan, Profile, SettingsDocument, Snapshot, ValidationError, migrate_json,
 };
-use ms_platform_windows::ShellApplyProvider;
 #[cfg(windows)]
 use ms_platform_windows::AppBarWindowEvent;
+use ms_platform_windows::ShellApplyProvider;
 #[cfg(windows)]
 use ms_platform_windows::{FlyoutKind, SurfaceAppBarController};
 use std::fs;
@@ -26,13 +26,8 @@ pub enum TaskbarPanel {
 #[cfg(windows)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TaskbarInteractionEffect {
-    PanelVisibilityChanged {
-        panel: TaskbarPanel,
-        visible: bool,
-    },
-    PinnedAppLaunchRequested {
-        executable: PathBuf,
-    },
+    PanelVisibilityChanged { panel: TaskbarPanel, visible: bool },
+    PinnedAppLaunchRequested { executable: PathBuf },
 }
 
 #[cfg(windows)]
@@ -102,7 +97,9 @@ impl TaskbarInteractionController {
                     TaskbarPanel::ControlCenter => FlyoutKind::ControlCenter,
                 };
                 if visible {
-                    surface.show_flyout(kind).map_err(|error| error.to_string())?;
+                    surface
+                        .show_flyout(kind)
+                        .map_err(|error| error.to_string())?;
                 } else {
                     surface.hide_flyout(kind);
                 }
@@ -110,7 +107,9 @@ impl TaskbarInteractionController {
             TaskbarInteractionEffect::PinnedAppLaunchRequested { executable } => {
                 std::process::Command::new(executable)
                     .spawn()
-                    .map_err(|error| format!("échec du lancement de l'application épinglée: {error}"))?;
+                    .map_err(|error| {
+                        format!("échec du lancement de l'application épinglée: {error}")
+                    })?;
             }
         }
         Ok(())

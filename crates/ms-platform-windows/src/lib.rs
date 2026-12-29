@@ -230,6 +230,135 @@ pub fn plan_taskbar_layout(screen: &Screen, style: TaskbarStyle) -> TaskbarLayou
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DisplayCardLayout {
+    pub screen_id: ms_core::Id,
+    pub card: Rect,
+    pub brightness: Rect,
+    pub refresh_rates: Vec<Rect>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ControlCenterContent {
+    pub display_cards: Vec<DisplayCardLayout>,
+    pub wifi: Rect,
+    pub bluetooth: Rect,
+    pub audio: Rect,
+    pub power: Rect,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TrayGridItem {
+    pub index: usize,
+    pub bounds: Rect,
+    pub pinned: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TrayContent {
+    pub items: Vec<TrayGridItem>,
+    pub footer: Rect,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum FlyoutContent {
+    Empty,
+    ControlCenter(ControlCenterContent),
+    Tray(TrayContent),
+}
+
+pub fn control_center_content(screen_ids: &[ms_core::Id]) -> ControlCenterContent {
+    let mut display_cards = Vec::with_capacity(screen_ids.len());
+    for (index, screen_id) in screen_ids.iter().copied().enumerate() {
+        let top = 112 + index as i32 * 116;
+        let card = Rect {
+            x: 16,
+            y: top,
+            width: 328,
+            height: 104,
+        };
+        let brightness = Rect {
+            x: 32,
+            y: top + 48,
+            width: 296,
+            height: 8,
+        };
+        let refresh_rates = [60, 120, 144]
+            .into_iter()
+            .enumerate()
+            .map(|(rate, _)| Rect {
+                x: 32 + rate as i32 * 88,
+                y: top + 72,
+                width: 80,
+                height: 22,
+            })
+            .collect();
+        display_cards.push(DisplayCardLayout {
+            screen_id,
+            card,
+            brightness,
+            refresh_rates,
+        });
+    }
+    ControlCenterContent {
+        display_cards,
+        wifi: Rect {
+            x: 16,
+            y: 16,
+            width: 158,
+            height: 44,
+        },
+        bluetooth: Rect {
+            x: 186,
+            y: 16,
+            width: 158,
+            height: 44,
+        },
+        audio: Rect {
+            x: 16,
+            y: 72,
+            width: 158,
+            height: 28,
+        },
+        power: Rect {
+            x: 186,
+            y: 72,
+            width: 158,
+            height: 28,
+        },
+    }
+}
+
+pub fn tray_content(item_count: usize, columns: usize) -> TrayContent {
+    let columns = columns.max(1);
+    let items = (0..item_count)
+        .map(|index| {
+            let column = index % columns;
+            let row = index / columns;
+            TrayGridItem {
+                index,
+                bounds: Rect {
+                    x: 16 + column as i32 * 43,
+                    y: 16 + row as i32 * 43,
+                    width: 40,
+                    height: 40,
+                },
+                pinned: false,
+            }
+        })
+        .collect();
+    let rows = item_count.div_ceil(columns);
+    TrayContent {
+        items,
+        footer: Rect {
+            x: 16,
+            y: 24 + rows as i32 * 43,
+            width: columns as u32 * 43 - 3,
+            height: 24,
+        },
+    }
+}
+
 #[cfg(windows)]
 pub fn plan_taskbar_layers(
     profile: &Profile,
@@ -471,8 +600,7 @@ unsafe extern "system" fn taskbar_wnd_proc(
 ) -> windows::Win32::Foundation::LRESULT {
     use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, PAINTSTRUCT};
     use windows::Win32::UI::WindowsAndMessaging::{
-        DefWindowProcW, GetWindowLongPtrW, GWLP_USERDATA, PostMessageW, WM_LBUTTONDOWN,
-        WM_PAINT,
+        DefWindowProcW, GWLP_USERDATA, GetWindowLongPtrW, PostMessageW, WM_LBUTTONDOWN, WM_PAINT,
     };
     if message == WM_PAINT {
         let mut paint = PAINTSTRUCT::default();
@@ -524,7 +652,11 @@ fn hit_test_taskbar(state: &TaskbarVisualState, x: i32, y: i32) -> Option<Taskba
         .layers
         .iter()
         .rev()
-        .find(|layer| layer.bounds.contains(x + state.layout.visual.x, y + state.layout.visual.y))
+        .find(|layer| {
+            layer
+                .bounds
+                .contains(x + state.layout.visual.x, y + state.layout.visual.y)
+        })
         .map(|layer| match &layer.kind {
             TaskbarLayerKind::Start => TaskbarAction::Start,
             TaskbarLayerKind::PinnedApp => TaskbarAction::PinnedApp,
@@ -535,10 +667,7 @@ fn hit_test_taskbar(state: &TaskbarVisualState, x: i32, y: i32) -> Option<Taskba
 }
 
 #[cfg(windows)]
-unsafe fn paint_taskbar_hdc(
-    hdc: windows::Win32::Graphics::Gdi::HDC,
-    state: &TaskbarVisualState,
-) {
+unsafe fn paint_taskbar_hdc(hdc: windows::Win32::Graphics::Gdi::HDC, state: &TaskbarVisualState) {
     use windows::Win32::Foundation::{COLORREF, RECT};
     use windows::Win32::Graphics::Gdi::{
         CreateSolidBrush, DeleteObject, FillRect, HGDIOBJ, RoundRect,
@@ -594,7 +723,7 @@ impl AppBarWindowHost {
         use windows::Win32::Foundation::HINSTANCE;
         use windows::Win32::Graphics::Gdi::HBRUSH;
         use windows::Win32::UI::WindowsAndMessaging::{
-            CreateWindowExW, RegisterClassW, WNDCLASSW, WINDOW_EX_STYLE, WS_POPUP,
+            CreateWindowExW, RegisterClassW, WINDOW_EX_STYLE, WNDCLASSW, WS_POPUP,
         };
         use windows::core::PCWSTR;
         let class = [
@@ -699,7 +828,7 @@ impl AppBarWindowHost {
 
     pub fn render_visual_rect(&self, visual: Rect) -> Result<(), PlatformError> {
         use windows::Win32::UI::WindowsAndMessaging::{
-            SetWindowPos, HWND_TOP, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+            HWND_TOP, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowPos,
         };
         let ok = unsafe {
             SetWindowPos(
@@ -786,9 +915,7 @@ impl AppBarWindowHost {
         });
         self.previous_rendered = self.rendered.replace(visual);
         if let Some(rendered) = self.rendered.as_deref() {
-            use windows::Win32::UI::WindowsAndMessaging::{
-                SetWindowLongPtrW, GWLP_USERDATA,
-            };
+            use windows::Win32::UI::WindowsAndMessaging::{GWLP_USERDATA, SetWindowLongPtrW};
             unsafe {
                 SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, rendered as *const _ as isize);
             }
@@ -817,14 +944,12 @@ impl AppBarWindowHost {
             ABN_FULLSCREENAPP, ABN_POSCHANGED, ABN_STATECHANGE, ABN_WINDOWARRANGE,
         };
         use windows::Win32::UI::WindowsAndMessaging::{
-            DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE, WM_DISPLAYCHANGE,
+            DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage, WM_DISPLAYCHANGE,
             WM_SETTINGCHANGE,
         };
         let mut events = Vec::new();
         let mut message = MSG::default();
-        while unsafe {
-            PeekMessageW(&mut message, Some(self.hwnd), 0, 0, PM_REMOVE).as_bool()
-        } {
+        while unsafe { PeekMessageW(&mut message, Some(self.hwnd), 0, 0, PM_REMOVE).as_bool() } {
             if Some(message.message) == self.callback_message {
                 match message.wParam.0 as u32 {
                     ABN_POSCHANGED => events.push(AppBarWindowEvent::PositionChanged),
@@ -950,6 +1075,12 @@ pub struct FlyoutWindowHost {
     kind: FlyoutKind,
     visible: bool,
     bounds: Option<Rect>,
+    _visual: Box<FlyoutVisualState>,
+}
+
+#[cfg(windows)]
+struct FlyoutVisualState {
+    content: FlyoutContent,
 }
 
 #[cfg(windows)]
@@ -979,6 +1110,13 @@ unsafe extern "system" fn flyout_wnd_proc(
         unsafe {
             let _ = FillRect(hdc, &paint.rcPaint, brush);
             let _ = DeleteObject(HGDIOBJ(brush.0));
+            let state = windows::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(
+                hwnd,
+                windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
+            ) as *const FlyoutVisualState;
+            if !state.is_null() {
+                paint_flyout_content(hdc, &(*state).content);
+            }
             let _ = EndPaint(hwnd, &paint);
         }
         return windows::Win32::Foundation::LRESULT(0);
@@ -987,6 +1125,58 @@ unsafe extern "system" fn flyout_wnd_proc(
         return windows::Win32::Foundation::LRESULT(0);
     }
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+}
+
+#[cfg(windows)]
+unsafe fn paint_flyout_content(hdc: windows::Win32::Graphics::Gdi::HDC, content: &FlyoutContent) {
+    use windows::Win32::Foundation::{COLORREF, RECT};
+    use windows::Win32::Graphics::Gdi::{CreateSolidBrush, DeleteObject, FillRect, HGDIOBJ};
+    let paint_rect = |rect: Rect, color: COLORREF| {
+        let brush = unsafe { CreateSolidBrush(color) };
+        let native = RECT {
+            left: rect.x,
+            top: rect.y,
+            right: rect.x + rect.width as i32,
+            bottom: rect.y + rect.height as i32,
+        };
+        unsafe {
+            let _ = FillRect(hdc, &native, brush);
+            let _ = DeleteObject(HGDIOBJ(brush.0));
+        }
+    };
+    match content {
+        FlyoutContent::Empty => {}
+        FlyoutContent::ControlCenter(control) => {
+            for rect in [
+                control.wifi,
+                control.bluetooth,
+                control.audio,
+                control.power,
+            ] {
+                paint_rect(rect, COLORREF(0x00483f35));
+            }
+            for card in &control.display_cards {
+                paint_rect(card.card, COLORREF(0x003c3938));
+                paint_rect(card.brightness, COLORREF(0x007d9bcb));
+                for rate in &card.refresh_rates {
+                    paint_rect(*rate, COLORREF(0x00564d68));
+                }
+            }
+        }
+        FlyoutContent::Tray(tray) => {
+            for item in &tray.items {
+                paint_rect(
+                    item.bounds,
+                    if item.pinned {
+                        COLORREF(0x007d9bcb)
+                    } else {
+                        COLORREF(0x00483f35)
+                    },
+                );
+            }
+            paint_rect(tray.footer, COLORREF(0x003c5147));
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -1057,8 +1247,32 @@ impl FlyoutWindowHost {
             WS_POPUP,
         };
         use windows::core::PCWSTR;
-        let class = [b'M' as u16, b'S' as u16, b'O' as u16, b'_' as u16, b'F' as u16, b'l' as u16, b'y' as u16, b'o' as u16, b'u' as u16, b't' as u16, 0];
-        let title = [b'M' as u16, b'S' as u16, b'O' as u16, b' ' as u16, b'F' as u16, b'l' as u16, b'y' as u16, b'o' as u16, b'u' as u16, b't' as u16, 0];
+        let class = [
+            b'M' as u16,
+            b'S' as u16,
+            b'O' as u16,
+            b'_' as u16,
+            b'F' as u16,
+            b'l' as u16,
+            b'y' as u16,
+            b'o' as u16,
+            b'u' as u16,
+            b't' as u16,
+            0,
+        ];
+        let title = [
+            b'M' as u16,
+            b'S' as u16,
+            b'O' as u16,
+            b' ' as u16,
+            b'F' as u16,
+            b'l' as u16,
+            b'y' as u16,
+            b'o' as u16,
+            b'u' as u16,
+            b't' as u16,
+            0,
+        ];
         let window_class = WNDCLASSW {
             lpfnWndProc: Some(flyout_wnd_proc),
             hInstance: HINSTANCE::default(),
@@ -1086,11 +1300,25 @@ impl FlyoutWindowHost {
             )
         }
         .map_err(|error| PlatformError::Win32(error.code().0 as u32))?;
+        let content = match kind {
+            FlyoutKind::ControlCenter => FlyoutContent::ControlCenter(control_center_content(&[])),
+            FlyoutKind::NotificationArea => FlyoutContent::Tray(tray_content(12, 5)),
+            FlyoutKind::Start | FlyoutKind::Pills => FlyoutContent::Empty,
+        };
+        let visual = Box::new(FlyoutVisualState { content });
+        unsafe {
+            windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(
+                hwnd,
+                windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
+                visual.as_ref() as *const _ as isize,
+            );
+        }
         Ok(Self {
             hwnd,
             kind,
             visible: false,
             bounds: None,
+            _visual: visual,
         })
     }
 
@@ -1108,7 +1336,7 @@ impl FlyoutWindowHost {
 
     pub fn show_for_layout(&mut self, layout: TaskbarLayout) -> Result<Rect, PlatformError> {
         use windows::Win32::UI::WindowsAndMessaging::{
-            SetWindowPos, HWND_TOP, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+            HWND_TOP, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowPos,
         };
         let (width, height) = match self.kind {
             FlyoutKind::Start => (520, 620),
@@ -1119,8 +1347,12 @@ impl FlyoutWindowHost {
         let x = match self.kind {
             FlyoutKind::Start => layout.visual.x + 16,
             FlyoutKind::Pills => layout.visual.x + (layout.visual.width as i32 - width as i32) / 2,
-            FlyoutKind::NotificationArea => layout.visual.x + layout.visual.width as i32 - width as i32 - 12,
-            FlyoutKind::ControlCenter => layout.visual.x + layout.visual.width as i32 - width as i32 - 12,
+            FlyoutKind::NotificationArea => {
+                layout.visual.x + layout.visual.width as i32 - width as i32 - 12
+            }
+            FlyoutKind::ControlCenter => {
+                layout.visual.x + layout.visual.width as i32 - width as i32 - 12
+            }
         };
         let rect = Rect {
             x,
@@ -1142,11 +1374,14 @@ impl FlyoutWindowHost {
         .map_err(|error| PlatformError::Win32(error.code().0 as u32))?;
         self.visible = true;
         self.bounds = Some(rect);
+        unsafe {
+            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(self.hwnd), None, false);
+        }
         Ok(rect)
     }
 
     pub fn hide(&mut self) {
-        use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
+        use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, ShowWindow};
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
@@ -1673,10 +1908,11 @@ fn discover_snapshot() -> Result<Snapshot, PlatformError> {
 mod tests {
     use super::{
         AppBarEdge, VirtualDesktopBackend, VirtualDesktopProvider, WindowsBuild,
-        WindowsVirtualDesktopProvider, plan_appbar_reservation, plan_taskbar_layout,
-        screen_from_geometry, select_virtual_desktop_backend, validated_virtual_desktop_status,
+        WindowsVirtualDesktopProvider, control_center_content, plan_appbar_reservation,
+        plan_taskbar_layout, screen_from_geometry, select_virtual_desktop_backend, tray_content,
+        validated_virtual_desktop_status,
     };
-    use ms_core::{SupportStatus, TaskbarStyle};
+    use ms_core::{Id, SupportStatus, TaskbarStyle};
 
     #[test]
     fn preserves_negative_virtual_desktop_coordinates() {
@@ -1792,6 +2028,30 @@ mod tests {
             validated_virtual_desktop_status(false, true, true, false),
             SupportStatus::Unsupported
         );
+    }
+
+    #[test]
+    fn creates_one_independent_brightness_slider_per_screen() {
+        let content = control_center_content(&[Id::from_u128(1), Id::from_u128(2)]);
+        assert_eq!(content.display_cards.len(), 2);
+        assert_eq!(content.display_cards[0].screen_id, Id::from_u128(1));
+        assert_eq!(content.display_cards[1].screen_id, Id::from_u128(2));
+        assert_ne!(
+            content.display_cards[0].brightness,
+            content.display_cards[1].brightness
+        );
+        assert_eq!(content.display_cards[0].refresh_rates.len(), 3);
+    }
+
+    #[test]
+    fn lays_out_hidden_tray_icons_in_a_pin_ready_grid() {
+        let content = tray_content(12, 5);
+        assert_eq!(content.items.len(), 12);
+        assert_eq!(content.items[0].bounds.x, 16);
+        assert_eq!(content.items[1].bounds.x, 59);
+        assert_eq!(content.items[5].bounds.y, 59);
+        assert!(content.items.iter().all(|item| !item.pinned));
+        assert_eq!(content.footer.y, 153);
     }
 
     #[cfg(not(windows))]

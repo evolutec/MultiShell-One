@@ -9,7 +9,7 @@ MultiShell-One est une réimplémentation indépendante. Les dépôts étudiés 
 | Référence | Usage de l’analyse | Licence observée | Décision |
 |---|---|---|---|
 | WinRust | séparation common/plugins, settings, rollback, Alt+Tab/tray | MIT OR Apache-2.0, notices tierces | Pas de copie directe ; audit fichier par fichier avant éventuelle inspiration de code permissif |
-| RMD | architecture core/platform/ui/app, écrans, taskbar, layouts | GPL-3.0-or-later | Réimplémentation indépendante |
+| RMD | architecture core/platform/ui/app, écrans, taskbar, layouts, Control Center Windows 11, luminosité par écran et tray caché | GPL-3.0-or-later | Réimplémentation indépendante ; seules les géométries, états et comportements observés servent de référence |
 | DeskSpherePro | profils par bureau, preview interactif, multi-écrans | Licence non clairement identifiée | Aucun code ni ressource copié |
 | smooth | séparation shell/compose/motion, géométrie pure, restauration | GPL-3.0-only pour l’application, composants séparés permissifs | Réimplémentation indépendante |
 | Lucent-Obsidian | settings versionnés, glass, capture DXGI, taskbar | MIT | Inspiration architecturale ; pas de copie directe |
