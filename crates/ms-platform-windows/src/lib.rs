@@ -360,6 +360,15 @@ pub struct AppBarWindowHost {
     hwnd: windows::Win32::Foundation::HWND,
     appbar: Option<AppBarRegistration>,
     callback_message: Option<u32>,
+    rendered: Option<TaskbarVisualState>,
+    previous_rendered: Option<TaskbarVisualState>,
+}
+
+#[cfg(windows)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TaskbarVisualState {
+    pub style: TaskbarStyle,
+    pub layout: TaskbarLayout,
 }
 
 #[cfg(windows)]
@@ -427,6 +436,8 @@ impl AppBarWindowHost {
             hwnd,
             appbar: None,
             callback_message: None,
+            rendered: None,
+            previous_rendered: None,
         })
     }
 
@@ -483,6 +494,72 @@ impl AppBarWindowHost {
         } else {
             Err(PlatformError::Win32(0))
         }
+    }
+
+    pub fn render_taskbar(
+        &mut self,
+        style: TaskbarStyle,
+        layout: TaskbarLayout,
+    ) -> Result<(), PlatformError> {
+        use windows::Win32::Foundation::{COLORREF, RECT};
+        use windows::Win32::Graphics::Gdi::{
+            CreateSolidBrush, DeleteObject, FillRect, GetDC, HGDIOBJ, ReleaseDC, RoundRect,
+        };
+        use windows::Win32::Graphics::Gdi::{InvalidateRect, UpdateWindow};
+        let hdc = unsafe { GetDC(Some(self.hwnd)) };
+        if hdc.is_invalid() {
+            return Err(PlatformError::Win32(0));
+        }
+        let width = layout.visual.width as i32;
+        let height = layout.visual.height as i32;
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: width,
+            bottom: height,
+        };
+        let brush = unsafe { CreateSolidBrush(COLORREF(0x00232220)) };
+        let painted = if matches!(style, TaskbarStyle::FullWidth | TaskbarStyle::Classic) {
+            (unsafe { FillRect(hdc, &rect, brush) }) != 0
+        } else {
+            unsafe {
+                RoundRect(
+                    hdc,
+                    0,
+                    0,
+                    width,
+                    height,
+                    layout.corner_radius as i32 * 2,
+                    layout.corner_radius as i32 * 2,
+                )
+                .as_bool()
+            }
+        };
+        unsafe {
+            let _ = DeleteObject(HGDIOBJ(brush.0));
+            let _ = ReleaseDC(Some(self.hwnd), hdc);
+        }
+        if !painted {
+            return Err(PlatformError::Win32(0));
+        }
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), Some(&mut rect), false);
+            let _ = UpdateWindow(self.hwnd);
+        }
+        let visual = TaskbarVisualState { style, layout };
+        self.previous_rendered = self.rendered.replace(visual);
+        Ok(())
+    }
+
+    pub fn rendered_state(&self) -> Option<&TaskbarVisualState> {
+        self.rendered.as_ref()
+    }
+
+    pub fn rollback_visual(&mut self) -> Result<(), PlatformError> {
+        let previous = self.previous_rendered.take().ok_or_else(|| {
+            PlatformError::MutationUnsupported("aucun rendu taskbar précédent à restaurer".into())
+        })?;
+        self.render_taskbar(previous.style, previous.layout)
     }
 
     pub fn pump_pending_messages(&self) -> Vec<AppBarWindowEvent> {
@@ -583,6 +660,7 @@ impl SurfaceAppBarController {
                 .register_appbar(AppBarEdge::Bottom, 0x8001, layout.reservation)?;
         }
         self.host.render_visual_rect(layout.visual)?;
+        self.host.render_taskbar(style.clone(), layout)?;
         let state = SurfaceLayoutState {
             desktop_id: self.desktop_id,
             screen_id: self.screen_id,
