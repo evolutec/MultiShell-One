@@ -1,6 +1,7 @@
 //! Services d'application : persistance, migration et sauvegarde des profils.
 
 use ms_core::{ApplyOperation, ApplyPlan, SettingsDocument, ValidationError, migrate_json};
+use ms_platform_windows::ShellApplyProvider;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -79,6 +80,38 @@ impl SettingsStore {
 pub trait ApplyExecutor {
     fn apply(&mut self, operation: &ApplyOperation) -> Result<(), String>;
     fn rollback(&mut self, operation: &ApplyOperation) -> Result<(), String>;
+}
+
+pub struct PlatformApplyExecutor<P> {
+    provider: P,
+}
+
+impl<P> PlatformApplyExecutor<P> {
+    pub fn new(provider: P) -> Self {
+        Self { provider }
+    }
+
+    pub fn provider(&self) -> &P {
+        &self.provider
+    }
+
+    pub fn provider_mut(&mut self) -> &mut P {
+        &mut self.provider
+    }
+}
+
+impl<P: ShellApplyProvider> ApplyExecutor for PlatformApplyExecutor<P> {
+    fn apply(&mut self, operation: &ApplyOperation) -> Result<(), String> {
+        self.provider
+            .apply_operation(operation)
+            .map_err(|error| error.to_string())
+    }
+
+    fn rollback(&mut self, operation: &ApplyOperation) -> Result<(), String> {
+        self.provider
+            .rollback_operation(operation)
+            .map_err(|error| error.to_string())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
