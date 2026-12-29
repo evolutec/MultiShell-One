@@ -159,7 +159,98 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .join(", ")
         );
     }
-    let (profile, active_desktop_id) = runtime_profile(&snapshot);
+    let state_path = std::env::var_os("MULTISHELL_ONE_STATE")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("multishell-one.redb"));
+    let store = EmbeddedStateStore::new(state_path);
+    println!(
+        "MultiShell-One: stockage redb configuré dans {}",
+        store.path().display()
+    );
+
+    fn wallpaper_map_from_profile(profile: &ms_core::Profile) -> std::collections::BTreeMap<(ms_core::Id, ms_core::Id), String> {
+        let mut map = std::collections::BTreeMap::new();
+        for surface in &profile.surfaces {
+            for el in &surface.elements {
+                if matches!(el.kind, ms_core::ElementKind::Wallpaper) {
+                    if let Some(path) = el.properties.get("wallpaper_path") {
+                        map.insert((surface.desktop_id, surface.screen_id), path.clone());
+                    }
+                }
+            }
+        }
+        map
+    }
+
+    let (profile, mut active_desktop_id) = {
+        let (runtime_p, active_desktop_id) = runtime_profile(&snapshot);
+        match store.load_document() {
+        Ok(Some(doc)) => {
+            eprintln!("MultiShell-One: document chargé ({} profils)", doc.profiles.len());
+            for pr in &doc.profiles {
+                for s in &pr.surfaces {
+                    for e in &s.elements {
+                        if matches!(e.kind, ms_core::ElementKind::Wallpaper) {
+                            eprintln!(
+                                "  saved wp: desktop={:?} screen={:?} path={:?}",
+                                s.desktop_id,
+                                s.screen_id,
+                                e.properties.get("wallpaper_path")
+                            );
+                        }
+                    }
+                }
+            }
+            if let Some(saved) = doc
+                .profiles
+                .iter()
+                .find(|p| p.id == doc.active_profile)
+                .or_else(|| doc.profiles.first())
+            {
+                let mut merged = runtime_p.clone();
+                merged.name = saved.name.clone();
+                // overlay saved surface elements (wallpaper etc.) onto runtime surfaces
+                for saved_surface in &saved.surfaces {
+                    if let Some(surface) = merged.surfaces.iter_mut().find(|s| s.desktop_id == saved_surface.desktop_id && s.screen_id == saved_surface.screen_id) {
+                        for saved_el in &saved_surface.elements {
+                            if let Some(el) = surface.elements.iter_mut().find(|e| std::mem::discriminant(&e.kind) == std::mem::discriminant(&saved_el.kind)) {
+                                el.properties = saved_el.properties.clone();
+                                el.enabled = saved_el.enabled;
+                                el.kind = saved_el.kind.clone();
+                            } else {
+                                surface.elements.push(saved_el.clone());
+                            }
+                        }
+                    } else {
+                        merged.surfaces.push(saved_surface.clone());
+                    }
+                }
+                eprintln!("MultiShell-One: profil fusionné, {} surfaces, {} wallpapers", merged.surfaces.len(), wallpaper_map_from_profile(&merged).len());
+                (merged, active_desktop_id)
+            } else {
+                (runtime_p, active_desktop_id)
+            }
+        }
+        Ok(None) => {
+            eprintln!("MultiShell-One: aucun document sauvegardé");
+            (runtime_p, active_desktop_id)
+        }
+        Err(error) => {
+            eprintln!("MultiShell-One: échec chargement document: {error}");
+            (runtime_p, active_desktop_id)
+        }
+        }
+    };
+    let mut wallpaper_by_surface = wallpaper_map_from_profile(&profile);
+    // apply saved wallpaper for the currently active virtual desktop (primary screen)
+    if let Some(primary_screen_id) = snapshot.screens.first().map(|s| s.id) {
+        if let Some(path) = wallpaper_by_surface.get(&(active_desktop_id, primary_screen_id)).cloned() {
+            match ms_platform_windows::apply_wallpaper(&path) {
+                Ok(()) => println!("MultiShell-One: fond d'écran restauré pour le bureau actif: {path}"),
+                Err(error) => eprintln!("MultiShell-One: restauration fond d'écran impossible: {error}"),
+            }
+        }
+    }
     let mut native_icons = discover_native_taskbar_icons();
     let mut last_icon_signature = taskbar_icon_signature(&native_icons);
     let pinned_count = native_icons.iter().filter(|icon| icon.pinned).count();
@@ -209,18 +300,29 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         ));
     }
 
-    let state_path = std::env::var_os("MULTISHELL_ONE_STATE")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::PathBuf::from("multishell-one.redb"));
-    let store = EmbeddedStateStore::new(state_path);
-    println!(
-        "MultiShell-One: stockage redb configuré dans {}",
-        store.path().display()
-    );
-
     let mut customization_panel: Option<SettingsPreviewController> = None;
     let mut last_icon_refresh = Instant::now();
+    let mut last_desktop_poll = Instant::now();
     loop {
+        // apply wallpaper when Windows virtual desktop changes
+        if last_desktop_poll.elapsed() >= Duration::from_millis(500) {
+            last_desktop_poll = Instant::now();
+            if let Ok(current) = ms_platform_windows::current_virtual_desktop_id() {
+                if current != active_desktop_id {
+                    active_desktop_id = current;
+                    if let Some(primary_screen_id) = snapshot.screens.first().map(|s| s.id) {
+                        if let Some(path) = wallpaper_by_surface.get(&(active_desktop_id, primary_screen_id)).cloned() {
+                            match ms_platform_windows::apply_wallpaper(&path) {
+                                Ok(()) => println!("MultiShell-One: fond d'écran appliqué (changement de bureau): {path}"),
+                                Err(error) => eprintln!("MultiShell-One: échec application fond (changement de bureau): {error}"),
+                            }
+                        } else {
+                            println!("MultiShell-One: bureau virtuel changé, aucun fond personnalisé enregistré");
+                        }
+                    }
+                }
+            }
+        }
         for (screen, taskbar_host, start_host, pills_host, tray_host) in &mut screen_hosts {
             let mut events = taskbar_host.pump_pending_messages();
             events.extend(start_host.pump_pending_messages());
@@ -308,13 +410,38 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         navigation.section
                     );
                 }
-                if let Some(path) = panel.take_apply_wallpaper() {
-                    match ms_platform_windows::apply_wallpaper(&path) {
-                        Ok(()) => println!("MultiShell-One: fond d'écran appliqué: {path}"),
-                        Err(error) => {
-                            eprintln!("MultiShell-One: impossible d'appliquer le fond d'écran: {error}")
-                        }
+                if let Some((desktop_id, path)) = panel.take_apply_wallpaper() {
+                    // update in-memory map for desktop-switch application
+                    if let Some(primary_screen_id) = snapshot.screens.first().map(|s| s.id) {
+                        wallpaper_by_surface.insert((desktop_id, primary_screen_id), path.clone());
                     }
+                    let current = ms_platform_windows::current_virtual_desktop_id().ok().or(snapshot.virtual_desktops.current_desktop);
+                    let is_current = current.map(|id| id == desktop_id).unwrap_or(true);
+                    if is_current {
+                        match ms_platform_windows::apply_wallpaper(&path) {
+                            Ok(()) => println!("MultiShell-One: fond d'écran appliqué (bureau actif): {path}"),
+                            Err(error) => {
+                                eprintln!("MultiShell-One: impossible d'appliquer le fond d'écran: {error}")
+                            }
+                        }
+                    } else {
+                        println!("MultiShell-One: fond d'écran sauvegardé pour le bureau {:?} (sera appliqué quand ce bureau deviendra actif): {path}", desktop_id);
+                    }
+                }
+                if let Some(updated_profile) = panel.take_dirty_profile() {
+                    eprintln!("MultiShell-One: sauvegarde personnalisations...");
+                    let doc = ms_core::SettingsDocument {
+                        schema_version: ms_core::SCHEMA_VERSION,
+                        active_profile: updated_profile.id,
+                        profiles: vec![updated_profile.clone()],
+                    };
+                    if let Err(error) = store.save_document(&doc) {
+                        eprintln!("MultiShell-One: impossible de sauvegarder les personnalisations: {error}");
+                    } else {
+                        println!("MultiShell-One: personnalisations sauvegardées");
+                    }
+                    // keep runtime profile in sync
+                    // (profile variable is not mutable here; persistence is the source of truth)
                 }
             }
         }

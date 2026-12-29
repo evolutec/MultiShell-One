@@ -1923,6 +1923,20 @@ pub fn apply_wallpaper(_path: &str) -> Result<(), PlatformError> {
 }
 
 #[cfg(windows)]
+pub fn current_virtual_desktop_id() -> Result<ms_core::Id, PlatformError> {
+    let current = winvd::get_current_desktop()
+        .map_err(|error| PlatformError::VirtualDesktop(format!("{error:?}")))?
+        .get_id()
+        .map_err(|error| PlatformError::VirtualDesktop(format!("{error:?}")))?;
+    Ok(ms_core::Id::from_u128(current.to_u128()))
+}
+
+#[cfg(not(windows))]
+pub fn current_virtual_desktop_id() -> Result<ms_core::Id, PlatformError> {
+    Err(PlatformError::UnsupportedHost)
+}
+
+#[cfg(windows)]
 fn set_wallpaper(path: &str) -> Result<(), PlatformError> {
     use std::os::windows::ffi::OsStrExt;
     use windows::Win32::UI::WindowsAndMessaging::{

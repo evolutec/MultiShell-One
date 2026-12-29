@@ -22,7 +22,7 @@ pub enum RendererError {
 #[cfg(windows)]
 mod windows_renderer {
     use super::RendererError;
-    use ms_core::{ElementKind, Id, Profile, Rect, Screen, Snapshot, TaskbarStyle};
+    use ms_core::{Element, ElementKind, Id, Profile, Rect, Screen, Snapshot, SurfaceConfig, TaskbarStyle};
     use ms_ui::{Rgba, SettingsNavigation};
     use std::collections::BTreeMap;
     use windows::Win32::Foundation::{
@@ -43,12 +43,12 @@ mod windows_renderer {
         CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW,         DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
-        GetClientRect, GetWindowLongPtrW, MSG, PM_REMOVE, PeekMessageW, PostMessageW,
-        RegisterClassW, SPI_GETDESKWALLPAPER, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
+        GetClientRect, GetWindowLongPtrW, LoadCursorW, MSG, PM_REMOVE, PeekMessageW, RegisterClassW,
+        SPI_GETDESKWALLPAPER, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER,
         SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, WINDOW_EX_STYLE,
         WM_CLOSE, WM_LBUTTONDOWN, WM_NCDESTROY, WM_PAINT, WM_RBUTTONDOWN, WNDCLASSW,
-        WS_OVERLAPPEDWINDOW,
+        WS_OVERLAPPEDWINDOW, IDC_ARROW,
     };
     use windows::core::PCWSTR;
 
@@ -206,6 +206,7 @@ mod windows_renderer {
         desktop_id: Id,
         desktop_name: String,
         desktop_options: Vec<(Id, String)>,
+        desktop_wallpapers: Vec<(Id, Option<String>)>,
         screen_id: Id,
         screens: Vec<ScreenInfo>,
         prefs: ElementPrefs,
@@ -214,6 +215,7 @@ mod windows_renderer {
         header_panel: Option<HeaderPanel>,
         virtual_desktop_status: String,
         pinned_note: String,
+        has_pending_changes: bool,
     }
 
     struct WindowState {
@@ -223,6 +225,7 @@ mod windows_renderer {
         right_click: Option<(i32, i32)>,
         wallpaper_bitmap: Option<HBITMAP>,
         wallpaper_size: (i32, i32),
+        wallpaper_cache: BTreeMap<String, (HBITMAP, (i32, i32))>,
         logo_bitmap: Option<HBITMAP>,
         logo_size: (i32, i32),
         font_title: HFONT,
@@ -236,6 +239,10 @@ mod windows_renderer {
                 if let Some(bitmap) = self.wallpaper_bitmap.take() {
                     let _ = DeleteObject(HGDIOBJ(bitmap.0));
                 }
+                for (_, (bitmap, _)) in self.wallpaper_cache.iter() {
+                    let _ = DeleteObject(HGDIOBJ(bitmap.0));
+                }
+                self.wallpaper_cache.clear();
                 if let Some(bitmap) = self.logo_bitmap.take() {
                     let _ = DeleteObject(HGDIOBJ(bitmap.0));
                 }
@@ -260,6 +267,7 @@ mod windows_renderer {
         fn create(display: PanelDisplay, width: u32, height: u32) -> Result<Self, RendererError> {
             let window_class = WNDCLASSW {
                 lpfnWndProc: Some(settings_wnd_proc),
+                hCursor: unsafe { LoadCursorW(None, IDC_ARROW).unwrap_or_default() },
                 lpszClassName: PCWSTR(CLASS_NAME.as_ptr()),
                 ..Default::default()
             };
@@ -305,6 +313,7 @@ mod windows_renderer {
                 right_click: None,
                 wallpaper_bitmap,
                 wallpaper_size,
+                wallpaper_cache: BTreeMap::new(),
                 logo_bitmap,
                 logo_size,
                 font_title: unsafe { make_font(18, 600) },
@@ -367,6 +376,31 @@ mod windows_renderer {
                     (*state).wallpaper_size = wallpaper_size;
                     (*state).wallpaper_path = wallpaper_path;
                 }
+
+                // Cache wallpapers for desktop cards (per-desktop thumbnails)
+                let mut needed: Vec<String> = display
+                    .desktop_wallpapers
+                    .iter()
+                    .filter_map(|(_, p)| p.clone())
+                    .collect();
+                needed.sort();
+                needed.dedup();
+                // drop unused
+                let stale: Vec<String> = (*state)
+                    .wallpaper_cache
+                    .keys()
+                    .filter(|k| !needed.iter().any(|n| n == *k))
+                    .cloned()
+                    .collect();
+                for k in stale {
+                    if let Some((bmp, _)) = (*state).wallpaper_cache.remove(&k) {
+                        let _ = DeleteObject(HGDIOBJ(bmp.0));
+                    }
+                }
+                for path in needed {
+                    ensure_wallpaper_cached(&mut (*state).wallpaper_cache, &path);
+                }
+
                 (*state).display = display;
                 let _ = InvalidateRect(Some(self.hwnd), None, false);
                 let _ = UpdateWindow(self.hwnd);
@@ -424,6 +458,7 @@ mod windows_renderer {
     struct PanelLayout {
         header: Rect,
         logo_slot: Rect,
+        btn_apply: Rect,
         btn_settings: Rect,
         btn_status: Rect,
         preview_area: Rect,
@@ -431,6 +466,10 @@ mod windows_renderer {
 
     impl PanelLayout {
         fn new(width: u32, height: u32) -> Self {
+            Self::new_with_bottom_reserve(width, height, 0)
+        }
+
+        fn new_with_bottom_reserve(width: u32, height: u32, bottom_reserve: u32) -> Self {
             let width = width.max(820);
             let height = height.max(520);
             let header = Rect {
@@ -457,15 +496,24 @@ mod windows_renderer {
                 width: 98,
                 height: 32,
             };
+            let btn_apply = Rect {
+                x: btn_settings.x - 108,
+                y: 11,
+                width: 98,
+                height: 32,
+            };
             let preview_area = Rect {
                 x: 22,
                 y: 104,
                 width: width.saturating_sub(44).max(320),
-                height: height.saturating_sub(124).max(220),
+                height: height
+                    .saturating_sub(124 + bottom_reserve)
+                    .max(180),
             };
             Self {
                 header,
                 logo_slot,
+                btn_apply,
                 btn_settings,
                 btn_status,
                 preview_area,
@@ -625,7 +673,9 @@ mod windows_renderer {
         header_panel: Option<HeaderPanel>,
         last_client_size: (u32, u32),
         pending_navigation: Option<SettingsNavigation>,
-        pending_apply_wallpaper: Option<String>,
+        pending_apply_wallpaper: Option<(Id, String)>,
+        dirty: bool,
+        save_pending: bool,
     }
 
     impl SettingsPreviewController {
@@ -668,6 +718,7 @@ mod windows_renderer {
                 None,
                 None,
                 system_wallpaper_path.as_deref(),
+                false,
             );
             let window = SettingsPreviewWindow::create(initial_display, width, height)?;
             let last_client_size = window.client_size();
@@ -686,6 +737,8 @@ mod windows_renderer {
                 last_client_size,
                 pending_navigation: None,
                 pending_apply_wallpaper: None,
+                dirty: false,
+                save_pending: false,
             };
             controller.refresh_display();
             Ok(controller)
@@ -733,8 +786,16 @@ mod windows_renderer {
             self.pending_navigation.take()
         }
 
-        pub fn take_apply_wallpaper(&mut self) -> Option<String> {
+        pub fn take_apply_wallpaper(&mut self) -> Option<(Id, String)> {
             self.pending_apply_wallpaper.take()
+        }
+
+        pub fn take_dirty_profile(&mut self) -> Option<Profile> {
+            if !self.save_pending {
+                return None;
+            }
+            self.save_pending = false;
+            Some(self.profile.clone())
         }
 
         fn screen_infos(&self) -> Vec<ScreenInfo> {
@@ -743,7 +804,12 @@ mod windows_renderer {
 
         fn handle_right_click(&mut self, x: i32, y: i32) -> bool {
             let client_size = self.window.client_size();
-            let layout = PanelLayout::new(client_size.0, client_size.1);
+            let reserve = self
+                .custom_panel
+                .as_ref()
+                .map(|p| custom_panel_height(p) + 28)
+                .unwrap_or(0);
+            let layout = PanelLayout::new_with_bottom_reserve(client_size.0, client_size.1, reserve);
             let screens = self.screen_infos();
             let monitors =
                 compute_side_by_side_monitors(layout.preview_area, &screens, &self.prefs);
@@ -865,42 +931,56 @@ mod windows_renderer {
                 CustomTarget::Wallpaper => match row {
                     0 => {
                         if let Some(path) = pick_wallpaper_file() {
-                            self.wallpaper_by_surface.insert((panel.desktop_id, panel.screen_id), path);
+                            self.wallpaper_by_surface
+                                .insert((panel.desktop_id, panel.screen_id), path.clone());
+                            self.upsert_wallpaper(panel.desktop_id, panel.screen_id, path);
                         }
                     }
-                    1 => {
-                        let path = self
-                            .wallpaper_by_surface
-                            .get(&(panel.desktop_id, panel.screen_id))
-                            .cloned()
-                            .or_else(|| {
-                                wallpaper_path_for_surface(
-                                    &self.profile,
-                                    panel.desktop_id,
-                                    panel.screen_id,
-                                    self.system_wallpaper_path.as_deref(),
-                                )
-                            });
-                        if let Some(path) = path {
-                            self.pending_apply_wallpaper = Some(path);
-                        }
-                    }
-                    2 => { /* ligne info */ }
+                    1 => { /* ligne info */ }
                     _ => { self.custom_panel = None; }
                 },
+            }
+            if matches!(panel.target, CustomTarget::Taskbar) {
+                self.upsert_taskbar_style(panel.desktop_id, panel.screen_id, self.prefs.taskbar_style.clone());
             }
             Some(true)
         }
 
         fn handle_click(&mut self, x: i32, y: i32) -> bool {
             let client_size = self.window.client_size();
-            let layout = PanelLayout::new(client_size.0, client_size.1);
+            let reserve = self
+                .custom_panel
+                .as_ref()
+                .map(|p| custom_panel_height(p) + 28)
+                .unwrap_or(0);
+            let layout = PanelLayout::new_with_bottom_reserve(client_size.0, client_size.1, reserve);
 
             if let Some(handled) = self.handle_custom_panel_click(x, y, client_size.0, client_size.1) {
                 return handled;
             }
 
             // Boutons du header
+            if self.dirty && layout.btn_apply.contains(x, y) {
+                // Appliquer les changements: appliquer le fond du bureau/écran sélectionné
+                let path = self
+                    .wallpaper_by_surface
+                    .get(&(self.selected_desktop_id, self.selected_screen_id))
+                    .cloned()
+                    .or_else(|| {
+                        wallpaper_path_for_surface(
+                            &self.profile,
+                            self.selected_desktop_id,
+                            self.selected_screen_id,
+                            self.system_wallpaper_path.as_deref(),
+                        )
+                    });
+                if let Some(path) = path {
+                    self.pending_apply_wallpaper = Some((self.selected_desktop_id, path));
+                }
+                self.dirty = false;
+                self.save_pending = true;
+                return true;
+            }
             if layout.btn_settings.contains(x, y) {
                 self.header_panel = if self.header_panel == Some(HeaderPanel::Settings) {
                     None
@@ -968,7 +1048,8 @@ mod windows_renderer {
                     });
                     if let Some(path) = pick_wallpaper_file() {
                         self.wallpaper_by_surface
-                            .insert((self.selected_desktop_id, screen_id), path);
+                            .insert((self.selected_desktop_id, screen_id), path.clone());
+                        self.upsert_wallpaper(self.selected_desktop_id, screen_id, path);
                     }
                 } else {
                     // Clic gauche sur élément : sélectionne l'écran, ferme panneau flottant
@@ -986,6 +1067,78 @@ mod windows_renderer {
             false
         }
 
+        fn upsert_wallpaper(&mut self, desktop_id: Id, screen_id: Id, path: String) {
+            if !self
+                .profile
+                .surfaces
+                .iter()
+                .any(|s| s.desktop_id == desktop_id && s.screen_id == screen_id)
+            {
+                self.profile.surfaces.push(SurfaceConfig {
+                    desktop_id,
+                    screen_id,
+                    elements: Vec::new(),
+                });
+            }
+            let next_id = 0x5741_4C50_1000_0000u128
+                + (self.profile.surfaces.len() as u128) * 0x100
+                + (self
+                    .profile
+                    .surfaces
+                    .iter()
+                    .find(|s| s.desktop_id == desktop_id && s.screen_id == screen_id)
+                    .map(|s| s.elements.len() as u128)
+                    .unwrap_or(0))
+                + 1;
+            if let Some(surface) = self
+                .profile
+                .surfaces
+                .iter_mut()
+                .find(|s| s.desktop_id == desktop_id && s.screen_id == screen_id)
+            {
+                if let Some(el) = surface
+                    .elements
+                    .iter_mut()
+                    .find(|e| matches!(e.kind, ElementKind::Wallpaper))
+                {
+                    el.properties.insert("wallpaper_path".into(), path);
+                    el.enabled = true;
+                } else {
+                    let mut properties = BTreeMap::new();
+                    properties.insert("wallpaper_path".into(), path);
+                    surface.elements.push(Element {
+                        id: Id::from_u128(next_id),
+                        kind: ElementKind::Wallpaper,
+                        bounds: Rect {
+                            x: 0,
+                            y: 0,
+                            width: 0,
+                            height: 0,
+                        },
+                        enabled: true,
+                        properties,
+                    });
+                }
+            }
+            self.dirty = true;
+            self.save_pending = true;
+        }
+
+        fn upsert_taskbar_style(&mut self, desktop_id: Id, screen_id: Id, style: TaskbarStyle) {
+            if let Some(surface) = self
+                .profile
+                .surfaces
+                .iter_mut()
+                .find(|s| s.desktop_id == desktop_id && s.screen_id == screen_id)
+            {
+                if let Some(el) = surface.elements.iter_mut().find(|e| matches!(e.kind, ElementKind::Taskbar { .. })) {
+                    el.kind = ElementKind::Taskbar { style };
+                    el.enabled = true;
+                    self.dirty = true;
+                }
+            }
+        }
+
         fn refresh_display(&mut self) {
             self.prefs_by_desktop
                 .insert(self.selected_desktop_id, self.prefs.clone());
@@ -999,6 +1152,7 @@ mod windows_renderer {
                 self.custom_panel,
                 self.header_panel,
                 self.system_wallpaper_path.as_deref(),
+                self.dirty,
             );
             self.window.update_display(display);
         }
@@ -1046,6 +1200,7 @@ mod windows_renderer {
         custom_panel: Option<CustomPanelState>,
         header_panel: Option<HeaderPanel>,
         system_wallpaper_path: Option<&str>,
+        has_pending_changes: bool,
     ) -> PanelDisplay {
         let desktop_name = profile
             .desktops
@@ -1063,6 +1218,19 @@ mod windows_renderer {
             .get(&(desktop_id, screen_id))
             .cloned()
             .or_else(|| wallpaper_path_for_surface(profile, desktop_id, screen_id, system_wallpaper_path));
+        let desktop_wallpapers = profile
+            .desktops
+            .iter()
+            .map(|desktop| {
+                let path = wallpaper_by_surface
+                    .get(&(desktop.id, screen_id))
+                    .cloned()
+                    .or_else(|| {
+                        wallpaper_path_for_surface(profile, desktop.id, screen_id, system_wallpaper_path)
+                    });
+                (desktop.id, path)
+            })
+            .collect();
         PanelDisplay {
             desktop_id,
             desktop_name,
@@ -1071,6 +1239,7 @@ mod windows_renderer {
                 .iter()
                 .map(|desktop| (desktop.id, desktop.name.clone()))
                 .collect(),
+            desktop_wallpapers,
             screen_id,
             screens: screen_infos_from_slice(&profile.screens),
             prefs: prefs.clone(),
@@ -1079,6 +1248,7 @@ mod windows_renderer {
             header_panel,
             virtual_desktop_status: vd_status,
             pinned_note,
+            has_pending_changes,
         }
     }
 
@@ -1245,7 +1415,12 @@ mod windows_renderer {
         let display = &state.display;
         let width = (client.right - client.left).max(1) as u32;
         let height = (client.bottom - client.top).max(1) as u32;
-        let layout = PanelLayout::new(width, height);
+        let reserve = display
+            .custom_panel
+            .as_ref()
+            .map(|p| custom_panel_height(p) + 28)
+            .unwrap_or(0);
+        let layout = PanelLayout::new_with_bottom_reserve(width, height, reserve);
 
         unsafe {
             let _ = SetBkMode(hdc, TRANSPARENT);
@@ -1317,6 +1492,10 @@ mod windows_renderer {
                     if active { ACCENT } else { TEXT_PRIMARY },
                 );
             };
+            if display.has_pending_changes {
+                rounded_fill_border(hdc, layout.btn_apply, ACCENT, ACCENT, 8);
+                draw_text(hdc, layout.btn_apply.x + 18, layout.btn_apply.y + 7, "Appliquer", Rgba(255, 255, 255, 255));
+            }
             draw_header_btn(
                 layout.btn_settings,
                 "Réglages",
@@ -1346,10 +1525,24 @@ mod windows_renderer {
                     width: 56,
                     height: 36,
                 };
-                if let Some(bmp) = state.wallpaper_bitmap {
-                    paint_cached_bitmap(hdc, thumb, bmp, state.wallpaper_size);
-                } else {
-                    rounded_fill(hdc, thumb, Rgba(30, 58, 138, 255), 5);
+                let thumb_path = display
+                    .desktop_wallpapers
+                    .iter()
+                    .find(|(id, _)| *id == *desktop_id)
+                    .and_then(|(_, p)| p.clone());
+                let mut painted = false;
+                if let Some(path) = thumb_path.as_deref() {
+                    if let Some((bmp, size)) = state.wallpaper_cache.get(path) {
+                        paint_cached_bitmap(hdc, thumb, *bmp, *size);
+                        painted = true;
+                    }
+                }
+                if !painted {
+                    if let Some(bmp) = state.wallpaper_bitmap {
+                        paint_cached_bitmap(hdc, thumb, bmp, state.wallpaper_size);
+                    } else {
+                        rounded_fill(hdc, thumb, Rgba(30, 58, 138, 255), 5);
+                    }
                 }
                 frame(hdc, thumb, if selected { ACCENT } else { BORDER_SUBTLE });
 
@@ -1678,12 +1871,16 @@ mod windows_renderer {
         }
     }
 
-    fn custom_panel_rect(client_width: u32, client_height: u32, panel: &CustomPanelState) -> Rect {
-        let h = match panel.target {
+    fn custom_panel_height(panel: &CustomPanelState) -> u32 {
+        match panel.target {
             CustomTarget::Start => 96,
             CustomTarget::Wallpaper => 148,
             _ => 176,
-        };
+        }
+    }
+
+    fn custom_panel_rect(client_width: u32, client_height: u32, panel: &CustomPanelState) -> Rect {
+        let h = custom_panel_height(panel);
         Rect {
             x: 22,
             y: client_height as i32 - h as i32 - 18,
@@ -1754,7 +1951,6 @@ mod windows_renderer {
                         .unwrap_or_else(|| "(aucun)".into());
                     vec![
                         "Changer le fond d'écran... (explorateur)".into(),
-                        "Appliquer au bureau virtuel sélectionné".into(),
                         format!("Actuel: {}", truncate_label(&current, 72)),
                         "Fermer".into(),
                     ]
@@ -1892,6 +2088,18 @@ mod windows_renderer {
             );
             let _ = SelectObject(source, previous);
             let _ = DeleteDC(source);
+        }
+    }
+
+    unsafe fn ensure_wallpaper_cached(
+        cache: &mut BTreeMap<String, (HBITMAP, (i32, i32))>,
+        path: &str,
+    ) {
+        if path.trim().is_empty() || cache.contains_key(path) {
+            return;
+        }
+        if let Some((bmp, w, h)) = unsafe { load_wic_bitmap(path) } {
+            cache.insert(path.to_string(), (bmp, (w, h)));
         }
     }
 
