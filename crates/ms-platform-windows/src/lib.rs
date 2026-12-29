@@ -308,6 +308,99 @@ impl AppBarRegistration {
     }
 }
 
+#[cfg(windows)]
+pub struct AppBarWindowHost {
+    hwnd: windows::Win32::Foundation::HWND,
+    appbar: Option<AppBarRegistration>,
+}
+
+#[cfg(windows)]
+impl AppBarWindowHost {
+    pub fn create() -> Result<Self, PlatformError> {
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, WINDOW_EX_STYLE, WS_POPUP};
+        use windows::core::PCWSTR;
+        let class = [
+            b'S' as u16,
+            b'T' as u16,
+            b'A' as u16,
+            b'T' as u16,
+            b'I' as u16,
+            b'C' as u16,
+            0,
+        ];
+        let title = [
+            b'M' as u16,
+            b'u' as u16,
+            b'l' as u16,
+            b't' as u16,
+            b'i' as u16,
+            b'S' as u16,
+            b'h' as u16,
+            b'e' as u16,
+            b'l' as u16,
+            b'l' as u16,
+            0,
+        ];
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                PCWSTR(class.as_ptr()),
+                PCWSTR(title.as_ptr()),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .map_err(|error| PlatformError::Win32(error.code().0 as u32))?;
+        Ok(Self { hwnd, appbar: None })
+    }
+
+    pub fn hwnd(&self) -> windows::Win32::Foundation::HWND {
+        self.hwnd
+    }
+
+    pub fn register_appbar(
+        &mut self,
+        edge: AppBarEdge,
+        callback_message: u32,
+        reservation: Rect,
+    ) -> Result<(), PlatformError> {
+        if self.appbar.is_some() {
+            return Err(PlatformError::MutationUnsupported(
+                "la fenêtre possède déjà une AppBar enregistrée".into(),
+            ));
+        }
+        let mut appbar = AppBarRegistration::new(self.hwnd, edge, callback_message);
+        appbar.register(reservation)?;
+        self.appbar = Some(appbar);
+        Ok(())
+    }
+
+    pub fn remove_appbar(&mut self) -> Result<(), PlatformError> {
+        if let Some(mut appbar) = self.appbar.take() {
+            if let Err(error) = appbar.remove() {
+                self.appbar = Some(appbar);
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+impl Drop for AppBarWindowHost {
+    fn drop(&mut self) {
+        let _ = self.remove_appbar();
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(self.hwnd) };
+    }
+}
+
 fn operation_element<'a>(profile: &'a Profile, operation: &ApplyOperation) -> Option<&'a Element> {
     let elements = operation
         .surface_target()

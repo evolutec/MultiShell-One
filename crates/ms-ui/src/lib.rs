@@ -1,6 +1,7 @@
 //! Contrats UI indépendants du toolkit : preview non destructif et navigation Settings.
 
-use ms_core::{Element, ElementKind, Id, Profile, Rect};
+use ms_core::{Element, ElementKind, Id, Profile, Rect, Screen, TaskbarStyle};
+use ms_platform_windows::{TaskbarLayout, plan_taskbar_layout};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,6 +65,23 @@ impl PreviewModel {
 
     pub fn select(&mut self, path: SelectionPath) {
         self.selection = Some(path);
+    }
+
+    pub fn taskbar_layout(
+        &self,
+        profile: &Profile,
+        desktop_id: Id,
+        screen: &Screen,
+    ) -> TaskbarLayout {
+        let style = profile
+            .elements_for_surface(desktop_id, screen.id)
+            .iter()
+            .find_map(|element| match element.kind {
+                ElementKind::Taskbar { ref style } if element.enabled => Some(style.clone()),
+                _ => None,
+            })
+            .unwrap_or(TaskbarStyle::FullWidth);
+        plan_taskbar_layout(screen, style)
     }
 }
 

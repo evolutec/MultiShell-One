@@ -51,6 +51,9 @@ fn clicking_taskbar_routes_to_taskbar_settings() {
     let preview = PreviewModel::default();
     let hit = preview.hit_test(&profile, 50, 1020).expect("taskbar hit");
     assert_eq!(hit.section, SettingsSection::Taskbar);
+    let layout = preview.taskbar_layout(&profile, Id::from_u128(2), &profile.screens[0]);
+    assert!(layout.notched);
+    assert_eq!(layout.visual.width, 1872);
 }
 
 #[test]

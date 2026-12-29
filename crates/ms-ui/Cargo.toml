@@ -7,4 +7,5 @@ publish = false
 
 [dependencies]
 ms-core.workspace = true
+ms-platform-windows.workspace = true
 serde.workspace = true
