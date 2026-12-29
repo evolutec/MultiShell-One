@@ -1,4 +1,7 @@
-use ms_core::{Element, ElementKind, Id, Profile, Rect, Screen, SurfaceConfig, VirtualDesktop};
+use ms_core::{
+    Capabilities, Element, ElementKind, Id, Profile, Rect, Screen, Snapshot, SurfaceConfig,
+    VirtualDesktop, VirtualDesktopSnapshot,
+};
 use ms_ui::{PreviewModel, SettingsSection};
 use std::collections::BTreeMap;
 
@@ -115,4 +118,119 @@ fn surface_preview_uses_the_selected_desktop_and_screen_configuration() {
             .hit_test_surface(&profile, Id::from_u128(20), Id::from_u128(30), 100, 100)
             .is_none()
     );
+}
+
+#[test]
+fn desktop_preview_preserves_two_screen_geometry_and_routes_hits() {
+    let desktop_id = Id::from_u128(50);
+    let left_id = Id::from_u128(51);
+    let right_id = Id::from_u128(52);
+    let left = Screen {
+        id: left_id,
+        device_path: "DISPLAY1".into(),
+        edid_fingerprint: None,
+        name: "Left".into(),
+        bounds: Rect {
+            x: -1280,
+            y: 80,
+            width: 1280,
+            height: 1024,
+        },
+        work_area: Rect {
+            x: -1280,
+            y: 80,
+            width: 1280,
+            height: 984,
+        },
+        dpi: 96,
+        primary: false,
+    };
+    let right = Screen {
+        id: right_id,
+        device_path: "DISPLAY2".into(),
+        edid_fingerprint: None,
+        name: "Primary".into(),
+        bounds: Rect {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        },
+        work_area: Rect {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1040,
+        },
+        dpi: 144,
+        primary: true,
+    };
+    let profile = Profile {
+        id: Id::from_u128(53),
+        name: "Multi-screen".into(),
+        desktops: vec![VirtualDesktop {
+            id: desktop_id,
+            name: "Desktop 1".into(),
+            ordinal: 0,
+        }],
+        screens: vec![left.clone(), right.clone()],
+        elements: vec![],
+        surfaces: vec![SurfaceConfig {
+            desktop_id,
+            screen_id: right_id,
+            elements: vec![Element {
+                id: Id::from_u128(54),
+                kind: ElementKind::Wallpaper,
+                bounds: Rect {
+                    x: 0,
+                    y: 0,
+                    width: 1920,
+                    height: 1040,
+                },
+                enabled: true,
+                properties: BTreeMap::new(),
+            }],
+        }],
+    };
+    let snapshot = Snapshot {
+        captured_at: "test".into(),
+        screens: vec![left, right],
+        virtual_desktops: VirtualDesktopSnapshot {
+            status: ms_core::SupportStatus::Available,
+            desktops: profile.desktops.clone(),
+            current_desktop: Some(desktop_id),
+            diagnostic: None,
+        },
+        capabilities: Capabilities {
+            monitor_enumeration: true,
+            ..Capabilities::default()
+        },
+    };
+    let preview = PreviewModel::default();
+    let scene = preview
+        .desktop_preview(
+            &profile,
+            &snapshot,
+            desktop_id,
+            Rect {
+                x: 0,
+                y: 0,
+                width: 1000,
+                height: 400,
+            },
+        )
+        .expect("scene multi-écrans");
+    assert_eq!(scene.screens.len(), 2);
+    assert!(scene.screens[0].canvas_bounds.x < scene.screens[1].canvas_bounds.x);
+    let right_frame = scene.screens[1];
+    let hit = preview
+        .hit_test_desktop(
+            &profile,
+            &scene,
+            right_frame.canvas_bounds.x + 20,
+            right_frame.canvas_bounds.y + 20,
+        )
+        .expect("hit sur le second écran");
+    assert_eq!(hit.element_id, Id::from_u128(54));
+    assert_eq!(hit.section, SettingsSection::Wallpaper);
 }

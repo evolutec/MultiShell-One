@@ -1,6 +1,6 @@
 //! Contrats UI indépendants du toolkit : preview non destructif et navigation Settings.
 
-use ms_core::{Element, ElementKind, Id, Profile, Rect, Screen, TaskbarStyle};
+use ms_core::{Element, ElementKind, Id, Profile, Rect, Screen, Snapshot, TaskbarStyle};
 use ms_platform_windows::{TaskbarLayout, plan_taskbar_layout};
 use serde::{Deserialize, Serialize};
 
@@ -31,6 +31,21 @@ pub struct PreviewHit {
     pub element_id: Id,
     pub kind: ElementKind,
     pub section: SettingsSection,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PreviewScreenFrame {
+    pub screen_id: Id,
+    pub source_bounds: Rect,
+    pub canvas_bounds: Rect,
+    pub scale: f32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct VirtualDesktopPreview {
+    pub desktop_id: Id,
+    pub canvas_bounds: Rect,
+    pub screens: Vec<PreviewScreenFrame>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -82,6 +97,100 @@ impl PreviewModel {
             })
             .unwrap_or(TaskbarStyle::FullWidth);
         plan_taskbar_layout(screen, style)
+    }
+
+    pub fn desktop_preview(
+        &self,
+        profile: &Profile,
+        snapshot: &Snapshot,
+        desktop_id: Id,
+        viewport: Rect,
+    ) -> Option<VirtualDesktopPreview> {
+        let screens = if snapshot.screens.is_empty() {
+            &profile.screens
+        } else {
+            &snapshot.screens
+        };
+        if screens.is_empty() || viewport.width == 0 || viewport.height == 0 {
+            return None;
+        }
+        let min_x = screens.iter().map(|screen| screen.bounds.x).min()?;
+        let min_y = screens.iter().map(|screen| screen.bounds.y).min()?;
+        let max_x = screens
+            .iter()
+            .map(|screen| screen.bounds.x + screen.bounds.width as i32)
+            .max()?;
+        let max_y = screens
+            .iter()
+            .map(|screen| screen.bounds.y + screen.bounds.height as i32)
+            .max()?;
+        let source_width = (max_x - min_x).max(1) as f32;
+        let source_height = (max_y - min_y).max(1) as f32;
+        let scale = (viewport.width as f32 / source_width)
+            .min(viewport.height as f32 / source_height)
+            .max(0.01);
+        let content_width = (source_width * scale).round() as u32;
+        let content_height = (source_height * scale).round() as u32;
+        let origin_x = viewport.x + (viewport.width.saturating_sub(content_width) / 2) as i32;
+        let origin_y = viewport.y + (viewport.height.saturating_sub(content_height) / 2) as i32;
+        let frames = screens
+            .iter()
+            .map(|screen| PreviewScreenFrame {
+                screen_id: screen.id,
+                source_bounds: screen.bounds,
+                canvas_bounds: Rect {
+                    x: origin_x + ((screen.bounds.x - min_x) as f32 * scale).round() as i32,
+                    y: origin_y + ((screen.bounds.y - min_y) as f32 * scale).round() as i32,
+                    width: (screen.bounds.width as f32 * scale).round().max(1.0) as u32,
+                    height: (screen.bounds.height as f32 * scale).round().max(1.0) as u32,
+                },
+                scale,
+            })
+            .collect();
+        Some(VirtualDesktopPreview {
+            desktop_id,
+            canvas_bounds: Rect {
+                x: origin_x,
+                y: origin_y,
+                width: content_width,
+                height: content_height,
+            },
+            screens: frames,
+        })
+    }
+
+    pub fn hit_test_desktop(
+        &self,
+        profile: &Profile,
+        preview: &VirtualDesktopPreview,
+        x: i32,
+        y: i32,
+    ) -> Option<PreviewHit> {
+        let frame = preview
+            .screens
+            .iter()
+            .rev()
+            .find(|frame| frame.canvas_bounds.contains(x, y))?;
+        let local_x = frame.source_bounds.x
+            + ((x - frame.canvas_bounds.x) as f32 / frame.scale).floor() as i32;
+        let local_y = frame.source_bounds.y
+            + ((y - frame.canvas_bounds.y) as f32 / frame.scale).floor() as i32;
+        self.hit_test_surface(
+            profile,
+            preview.desktop_id,
+            frame.screen_id,
+            local_x,
+            local_y,
+        )
+        .or_else(|| {
+            self.hit_test_surface(
+                profile,
+                preview.desktop_id,
+                frame.screen_id,
+                local_x - frame.source_bounds.x,
+                local_y - frame.source_bounds.y,
+            )
+        })
     }
 }
 

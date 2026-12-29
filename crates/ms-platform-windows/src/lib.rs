@@ -267,6 +267,51 @@ pub enum FlyoutContent {
     Tray(TrayContent),
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum FlyoutInteractionEvent {
+    BrightnessChanged { screen_id: ms_core::Id, percent: u8 },
+    RefreshRateRequested { screen_id: ms_core::Id, hertz: u32 },
+    TrayPinRequested { index: usize },
+}
+
+impl FlyoutContent {
+    pub fn hit_test(&self, x: i32, y: i32) -> Option<FlyoutInteractionEvent> {
+        match self {
+            Self::Empty => None,
+            Self::ControlCenter(control) => {
+                for card in &control.display_cards {
+                    if card.brightness.contains(x, y) {
+                        let offset = (x - card.brightness.x).max(0) as u32;
+                        let percent = offset
+                            .saturating_mul(100)
+                            .checked_div(card.brightness.width.max(1))
+                            .unwrap_or(0)
+                            .min(100) as u8;
+                        return Some(FlyoutInteractionEvent::BrightnessChanged {
+                            screen_id: card.screen_id,
+                            percent,
+                        });
+                    }
+                    for (index, refresh) in card.refresh_rates.iter().enumerate() {
+                        if refresh.contains(x, y) {
+                            return Some(FlyoutInteractionEvent::RefreshRateRequested {
+                                screen_id: card.screen_id,
+                                hertz: [60, 120, 144][index],
+                            });
+                        }
+                    }
+                }
+                None
+            }
+            Self::Tray(tray) => tray
+                .items
+                .iter()
+                .find(|item| item.bounds.contains(x, y))
+                .map(|item| FlyoutInteractionEvent::TrayPinRequested { index: item.index }),
+        }
+    }
+}
+
 pub fn control_center_content(screen_ids: &[ms_core::Id]) -> ControlCenterContent {
     let mut display_cards = Vec::with_capacity(screen_ids.len());
     for (index, screen_id) in screen_ids.iter().copied().enumerate() {
@@ -1221,6 +1266,10 @@ impl SurfaceFlyoutHosts {
         self.get_mut(kind).hide();
     }
 
+    pub fn set_control_center_screens(&mut self, screens: &[Screen]) {
+        self.control_center.set_control_center_screens(screens);
+    }
+
     pub fn reposition_visible(&mut self, layout: TaskbarLayout) -> Result<(), PlatformError> {
         for flyout in self.iter_mut() {
             if flyout.is_visible() {
@@ -1332,6 +1381,18 @@ impl FlyoutWindowHost {
 
     pub fn is_visible(&self) -> bool {
         self.visible
+    }
+
+    pub fn set_control_center_screens(&mut self, screens: &[Screen]) {
+        if self.kind != FlyoutKind::ControlCenter {
+            return;
+        }
+        self._visual.content = FlyoutContent::ControlCenter(control_center_content(
+            &screens.iter().map(|screen| screen.id).collect::<Vec<_>>(),
+        ));
+        unsafe {
+            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(self.hwnd), None, false);
+        }
     }
 
     pub fn show_for_layout(&mut self, layout: TaskbarLayout) -> Result<Rect, PlatformError> {
@@ -1453,6 +1514,7 @@ impl SurfaceAppBarController {
             element_id: ms_core::Id::from_u128(0),
         };
         validate_taskbar_preconditions(&operation, profile, snapshot)?;
+        self.flyouts.set_control_center_screens(&snapshot.screens);
         let screen = snapshot
             .screens
             .iter()
@@ -1907,10 +1969,10 @@ fn discover_snapshot() -> Result<Snapshot, PlatformError> {
 #[cfg(test)]
 mod tests {
     use super::{
-        AppBarEdge, VirtualDesktopBackend, VirtualDesktopProvider, WindowsBuild,
-        WindowsVirtualDesktopProvider, control_center_content, plan_appbar_reservation,
-        plan_taskbar_layout, screen_from_geometry, select_virtual_desktop_backend, tray_content,
-        validated_virtual_desktop_status,
+        AppBarEdge, FlyoutContent, FlyoutInteractionEvent, VirtualDesktopBackend,
+        VirtualDesktopProvider, WindowsBuild, WindowsVirtualDesktopProvider,
+        control_center_content, plan_appbar_reservation, plan_taskbar_layout, screen_from_geometry,
+        select_virtual_desktop_backend, tray_content, validated_virtual_desktop_status,
     };
     use ms_core::{Id, SupportStatus, TaskbarStyle};
 
@@ -2052,6 +2114,32 @@ mod tests {
         assert_eq!(content.items[5].bounds.y, 59);
         assert!(content.items.iter().all(|item| !item.pinned));
         assert_eq!(content.footer.y, 153);
+    }
+
+    #[test]
+    fn flyout_hit_testing_emits_screen_aware_actions() {
+        let screen_id = Id::from_u128(7);
+        let control = FlyoutContent::ControlCenter(control_center_content(&[screen_id]));
+        assert_eq!(
+            control.hit_test(180, 160),
+            Some(FlyoutInteractionEvent::BrightnessChanged {
+                screen_id,
+                percent: 50
+            })
+        );
+        assert_eq!(
+            control.hit_test(80, 190),
+            Some(FlyoutInteractionEvent::RefreshRateRequested {
+                screen_id,
+                hertz: 60
+            })
+        );
+        let tray = FlyoutContent::Tray(tray_content(12, 5));
+        assert_eq!(
+            tray.hit_test(59, 16),
+            Some(FlyoutInteractionEvent::TrayPinRequested { index: 1 })
+        );
+        assert_eq!(tray.hit_test(0, 0), None);
     }
 
     #[cfg(not(windows))]
