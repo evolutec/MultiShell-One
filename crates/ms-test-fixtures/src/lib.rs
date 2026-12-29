@@ -38,6 +38,7 @@ pub fn minimal_profile() -> Profile {
         }],
         screens: vec![primary_screen()],
         elements: vec![],
+        surfaces: vec![],
     }
 }
 

@@ -40,8 +40,22 @@ pub struct PreviewModel {
 
 impl PreviewModel {
     pub fn hit_test(&self, profile: &Profile, x: i32, y: i32) -> Option<PreviewHit> {
-        profile
-            .elements
+        self.hit_test_elements(&profile.elements, x, y)
+    }
+
+    pub fn hit_test_surface(
+        &self,
+        profile: &Profile,
+        desktop_id: Id,
+        screen_id: Id,
+        x: i32,
+        y: i32,
+    ) -> Option<PreviewHit> {
+        self.hit_test_elements(profile.elements_for_surface(desktop_id, screen_id), x, y)
+    }
+
+    fn hit_test_elements(&self, elements: &[Element], x: i32, y: i32) -> Option<PreviewHit> {
+        elements
             .iter()
             .rev()
             .find(|element| element.enabled && element.bounds.contains(x, y))

@@ -74,6 +74,13 @@ pub struct Element {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SurfaceConfig {
+    pub desktop_id: Id,
+    pub screen_id: Id,
+    pub elements: Vec<Element>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Screen {
     pub id: Id,
     pub device_path: String,
@@ -160,6 +167,8 @@ pub struct Profile {
     pub desktops: Vec<VirtualDesktop>,
     pub screens: Vec<Screen>,
     pub elements: Vec<Element>,
+    #[serde(default)]
+    pub surfaces: Vec<SurfaceConfig>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -263,6 +272,10 @@ pub enum ValidationError {
     ProfileMissing(Id),
     #[error("l'élément {0:?} n'est pas une taskbar")]
     NotATaskbar(Id),
+    #[error("la surface référence un bureau virtuel ou un écran introuvable")]
+    SurfaceReferenceMissing,
+    #[error("la surface bureau-écran est dupliquée")]
+    DuplicateSurface,
 }
 
 #[derive(Debug, Error)]
@@ -317,12 +330,39 @@ impl SettingsDocument {
                     return Err(ValidationError::InvalidGeometry(screen.id));
                 }
             }
+            let desktop_ids = profile
+                .desktops
+                .iter()
+                .map(|desktop| desktop.id)
+                .collect::<HashSet<_>>();
+            let screen_ids = profile
+                .screens
+                .iter()
+                .map(|screen| screen.id)
+                .collect::<HashSet<_>>();
+            let mut surfaces = HashSet::new();
+            for surface in &profile.surfaces {
+                if !desktop_ids.contains(&surface.desktop_id)
+                    || !screen_ids.contains(&surface.screen_id)
+                {
+                    return Err(ValidationError::SurfaceReferenceMissing);
+                }
+                if !surfaces.insert((surface.desktop_id, surface.screen_id)) {
+                    return Err(ValidationError::DuplicateSurface);
+                }
+            }
             for id in profile
                 .desktops
                 .iter()
                 .map(|v| v.id)
                 .chain(profile.screens.iter().map(|s| s.id))
                 .chain(profile.elements.iter().map(|e| e.id))
+                .chain(
+                    profile
+                        .surfaces
+                        .iter()
+                        .flat_map(|surface| surface.elements.iter().map(|element| element.id)),
+                )
             {
                 if !ids.insert(id) {
                     return Err(ValidationError::DuplicateId(id));
@@ -433,6 +473,16 @@ impl SettingsDocument {
     }
 }
 
+impl Profile {
+    pub fn elements_for_surface(&self, desktop_id: Id, screen_id: Id) -> &[Element] {
+        self.surfaces
+            .iter()
+            .find(|surface| surface.desktop_id == desktop_id && surface.screen_id == screen_id)
+            .map(|surface| surface.elements.as_slice())
+            .unwrap_or(self.elements.as_slice())
+    }
+}
+
 /// Migre un document JSON de la version 1 vers la version courante.
 /// La fonction retourne un JSON canonique validé et ne modifie jamais l'entrée.
 pub fn migrate_json(input: &str) -> Result<String, MigrationError> {
@@ -491,6 +541,7 @@ mod tests {
                 }],
                 screens: vec![screen],
                 elements: vec![],
+                surfaces: vec![],
             }],
         }
     }

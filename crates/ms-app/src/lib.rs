@@ -122,6 +122,7 @@ mod tests {
                     primary: true,
                 }],
                 elements: vec![],
+                surfaces: vec![],
             }],
         }
     }
