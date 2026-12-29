@@ -458,6 +458,7 @@ pub struct SurfaceAppBarController {
     desktop_id: ms_core::Id,
     screen_id: ms_core::Id,
     host: AppBarWindowHost,
+    flyouts: SurfaceFlyoutHosts,
     state: Option<SurfaceLayoutState>,
 }
 
@@ -952,6 +953,72 @@ pub struct FlyoutWindowHost {
 }
 
 #[cfg(windows)]
+pub struct SurfaceFlyoutHosts {
+    start: FlyoutWindowHost,
+    pills: FlyoutWindowHost,
+    notification_area: FlyoutWindowHost,
+    control_center: FlyoutWindowHost,
+}
+
+#[cfg(windows)]
+impl SurfaceFlyoutHosts {
+    pub fn create() -> Result<Self, PlatformError> {
+        Ok(Self {
+            start: FlyoutWindowHost::create(FlyoutKind::Start)?,
+            pills: FlyoutWindowHost::create(FlyoutKind::Pills)?,
+            notification_area: FlyoutWindowHost::create(FlyoutKind::NotificationArea)?,
+            control_center: FlyoutWindowHost::create(FlyoutKind::ControlCenter)?,
+        })
+    }
+
+    fn get_mut(&mut self, kind: FlyoutKind) -> &mut FlyoutWindowHost {
+        match kind {
+            FlyoutKind::Start => &mut self.start,
+            FlyoutKind::Pills => &mut self.pills,
+            FlyoutKind::NotificationArea => &mut self.notification_area,
+            FlyoutKind::ControlCenter => &mut self.control_center,
+        }
+    }
+
+    fn iter_mut(&mut self) -> [&mut FlyoutWindowHost; 4] {
+        [
+            &mut self.start,
+            &mut self.pills,
+            &mut self.notification_area,
+            &mut self.control_center,
+        ]
+    }
+
+    pub fn show(&mut self, kind: FlyoutKind, layout: TaskbarLayout) -> Result<Rect, PlatformError> {
+        for other in self.iter_mut() {
+            if other.kind() != kind {
+                other.hide();
+            }
+        }
+        self.get_mut(kind).show_for_layout(layout)
+    }
+
+    pub fn hide(&mut self, kind: FlyoutKind) {
+        self.get_mut(kind).hide();
+    }
+
+    pub fn reposition_visible(&mut self, layout: TaskbarLayout) -> Result<(), PlatformError> {
+        for flyout in self.iter_mut() {
+            if flyout.is_visible() {
+                flyout.show_for_layout(layout)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn dismiss_if_outside(&mut self, x: i32, y: i32) -> bool {
+        self.iter_mut()
+            .into_iter()
+            .any(|flyout| flyout.dismiss_if_outside(x, y))
+    }
+}
+
+#[cfg(windows)]
 impl FlyoutWindowHost {
     pub fn create(kind: FlyoutKind) -> Result<Self, PlatformError> {
         use windows::Win32::UI::WindowsAndMessaging::{
@@ -1068,6 +1135,7 @@ impl SurfaceAppBarController {
             desktop_id,
             screen_id,
             host: AppBarWindowHost::create()?,
+            flyouts: SurfaceFlyoutHosts::create()?,
             state: None,
         })
     }
@@ -1078,6 +1146,23 @@ impl SurfaceAppBarController {
 
     pub fn host(&self) -> &AppBarWindowHost {
         &self.host
+    }
+
+    pub fn show_flyout(&mut self, kind: FlyoutKind) -> Result<Rect, PlatformError> {
+        let layout = self
+            .state
+            .as_ref()
+            .map(|state| state.layout)
+            .ok_or_else(|| PlatformError::MutationUnsupported("surface non synchronisée".into()))?;
+        self.flyouts.show(kind, layout)
+    }
+
+    pub fn hide_flyout(&mut self, kind: FlyoutKind) {
+        self.flyouts.hide(kind);
+    }
+
+    pub fn dismiss_flyouts_if_outside(&mut self, x: i32, y: i32) -> bool {
+        self.flyouts.dismiss_if_outside(x, y)
     }
 
     pub fn sync(
@@ -1122,6 +1207,7 @@ impl SurfaceAppBarController {
             layout,
         };
         self.state = Some(state.clone());
+        self.flyouts.reposition_visible(layout)?;
         Ok(state)
     }
 
