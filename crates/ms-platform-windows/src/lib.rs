@@ -400,7 +400,15 @@ pub enum AppBarWindowEvent {
     WindowArrange,
     DisplayChanged,
     WorkAreaChanged,
+    StartRequested,
+    PinnedAppRequested,
+    PillsRequested,
+    NotificationAreaRequested,
+    ControlCenterRequested,
 }
+
+#[cfg(windows)]
+const TASKBAR_ACTION_MESSAGE: u32 = 0x8002;
 
 #[cfg(windows)]
 pub struct AppBarWindowHost {
@@ -462,7 +470,8 @@ unsafe extern "system" fn taskbar_wnd_proc(
 ) -> windows::Win32::Foundation::LRESULT {
     use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, PAINTSTRUCT};
     use windows::Win32::UI::WindowsAndMessaging::{
-        DefWindowProcW, GetWindowLongPtrW, GWLP_USERDATA, WM_PAINT,
+        DefWindowProcW, GetWindowLongPtrW, GWLP_USERDATA, PostMessageW, WM_LBUTTONDOWN,
+        WM_PAINT,
     };
     if message == WM_PAINT {
         let mut paint = PAINTSTRUCT::default();
@@ -476,7 +485,52 @@ unsafe extern "system" fn taskbar_wnd_proc(
         }
         return windows::Win32::Foundation::LRESULT(0);
     }
+    if message == WM_LBUTTONDOWN {
+        let state = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const TaskbarVisualState;
+        if !state.is_null() {
+            let packed = lparam.0 as u32;
+            let x = i16::from_ne_bytes((packed as u16).to_ne_bytes()) as i32;
+            let y = i16::from_ne_bytes(((packed >> 16) as u16).to_ne_bytes()) as i32;
+            if let Some(action) = unsafe { hit_test_taskbar(&*state, x, y) } {
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(hwnd),
+                        TASKBAR_ACTION_MESSAGE,
+                        windows::Win32::Foundation::WPARAM(action as usize),
+                        windows::Win32::Foundation::LPARAM(0),
+                    );
+                }
+            }
+        }
+        return windows::Win32::Foundation::LRESULT(0);
+    }
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy)]
+enum TaskbarAction {
+    Start = 1,
+    PinnedApp = 2,
+    Pills = 3,
+    NotificationArea = 4,
+    ControlCenter = 5,
+}
+
+#[cfg(windows)]
+fn hit_test_taskbar(state: &TaskbarVisualState, x: i32, y: i32) -> Option<TaskbarAction> {
+    state
+        .layers
+        .iter()
+        .rev()
+        .find(|layer| layer.bounds.contains(x + state.layout.visual.x, y + state.layout.visual.y))
+        .map(|layer| match &layer.kind {
+            TaskbarLayerKind::Start => TaskbarAction::Start,
+            TaskbarLayerKind::PinnedApp => TaskbarAction::PinnedApp,
+            TaskbarLayerKind::Pill => TaskbarAction::Pills,
+            TaskbarLayerKind::NotificationArea => TaskbarAction::NotificationArea,
+            TaskbarLayerKind::ControlCenter => TaskbarAction::ControlCenter,
+        })
 }
 
 #[cfg(windows)]
@@ -777,6 +831,15 @@ impl AppBarWindowHost {
                     ABN_WINDOWARRANGE | ABN_FULLSCREENAPP => {
                         events.push(AppBarWindowEvent::WindowArrange)
                     }
+                    _ => {}
+                }
+            } else if message.message == TASKBAR_ACTION_MESSAGE {
+                match message.wParam.0 as u32 {
+                    1 => events.push(AppBarWindowEvent::StartRequested),
+                    2 => events.push(AppBarWindowEvent::PinnedAppRequested),
+                    3 => events.push(AppBarWindowEvent::PillsRequested),
+                    4 => events.push(AppBarWindowEvent::NotificationAreaRequested),
+                    5 => events.push(AppBarWindowEvent::ControlCenterRequested),
                     _ => {}
                 }
             } else if message.message == WM_DISPLAYCHANGE {
