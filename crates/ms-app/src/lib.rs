@@ -4,11 +4,88 @@ use ms_core::{
     ApplyOperation, ApplyPlan, Profile, SettingsDocument, Snapshot, ValidationError, migrate_json,
 };
 use ms_platform_windows::ShellApplyProvider;
+#[cfg(windows)]
+use ms_platform_windows::AppBarWindowEvent;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
+
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskbarPanel {
+    Start,
+    Pills,
+    NotificationArea,
+    ControlCenter,
+}
+
+#[cfg(windows)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TaskbarInteractionEffect {
+    PanelVisibilityChanged {
+        panel: TaskbarPanel,
+        visible: bool,
+    },
+    PinnedAppLaunchRequested {
+        executable: PathBuf,
+    },
+}
+
+#[cfg(windows)]
+#[derive(Debug, Default)]
+pub struct TaskbarInteractionController {
+    visible_panel: Option<TaskbarPanel>,
+}
+
+#[cfg(windows)]
+impl TaskbarInteractionController {
+    pub fn visible_panel(&self) -> Option<TaskbarPanel> {
+        self.visible_panel
+    }
+
+    pub fn handle_event(
+        &mut self,
+        event: AppBarWindowEvent,
+        pinned_executable: Option<&Path>,
+    ) -> Result<Option<TaskbarInteractionEffect>, String> {
+        let panel = match event {
+            AppBarWindowEvent::StartRequested => TaskbarPanel::Start,
+            AppBarWindowEvent::PillsRequested => TaskbarPanel::Pills,
+            AppBarWindowEvent::NotificationAreaRequested => TaskbarPanel::NotificationArea,
+            AppBarWindowEvent::ControlCenterRequested => TaskbarPanel::ControlCenter,
+            AppBarWindowEvent::PinnedAppRequested => {
+                let executable = pinned_executable
+                    .ok_or_else(|| "aucune application épinglée configurée".to_string())?;
+                if !executable.is_file() {
+                    return Err(format!(
+                        "l'application épinglée n'existe pas: {}",
+                        executable.display()
+                    ));
+                }
+                return Ok(Some(TaskbarInteractionEffect::PinnedAppLaunchRequested {
+                    executable: executable.to_path_buf(),
+                }));
+            }
+            _ => return Ok(None),
+        };
+        let visible = self.visible_panel != Some(panel);
+        self.visible_panel = visible.then_some(panel);
+        Ok(Some(TaskbarInteractionEffect::PanelVisibilityChanged {
+            panel,
+            visible,
+        }))
+    }
+
+    pub fn close_panel(&mut self) -> Option<TaskbarInteractionEffect> {
+        let panel = self.visible_panel.take()?;
+        Some(TaskbarInteractionEffect::PanelVisibilityChanged {
+            panel,
+            visible: false,
+        })
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum StorageError {
