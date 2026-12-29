@@ -2,7 +2,9 @@
 //! Les mutations du shell seront ajoutées derrière des ports distincts.
 
 use ms_core::SupportStatus;
-use ms_core::{ApplyOperation, Element, Profile, Rect, Screen, Snapshot, VirtualDesktopSnapshot};
+use ms_core::{
+    ApplyOperation, Element, Profile, Rect, Screen, Snapshot, TaskbarStyle, VirtualDesktopSnapshot,
+};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -184,6 +186,47 @@ pub fn plan_appbar_reservation(screen: &Screen, edge: AppBarEdge, thickness: u32
             width: screen.work_area.width,
             height: thickness,
         },
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TaskbarLayout {
+    pub reservation: Rect,
+    pub visual: Rect,
+    pub corner_radius: u32,
+    pub notched: bool,
+}
+
+pub fn plan_taskbar_layout(screen: &Screen, style: TaskbarStyle) -> TaskbarLayout {
+    let thickness = match style {
+        TaskbarStyle::FullWidth => 48,
+        TaskbarStyle::Classic => 40,
+        TaskbarStyle::Dock => 56,
+        TaskbarStyle::Pill | TaskbarStyle::NotchedPill => 48,
+    };
+    let reservation = plan_appbar_reservation(screen, AppBarEdge::Bottom, thickness);
+    let horizontal_inset: u32 = match style {
+        TaskbarStyle::FullWidth | TaskbarStyle::Classic => 0,
+        TaskbarStyle::Dock => 16,
+        TaskbarStyle::Pill | TaskbarStyle::NotchedPill => 24,
+    };
+    let visual = Rect {
+        x: reservation.x + horizontal_inset as i32,
+        y: reservation.y,
+        width: reservation
+            .width
+            .saturating_sub(horizontal_inset.saturating_mul(2)),
+        height: reservation.height,
+    };
+    TaskbarLayout {
+        reservation,
+        visual,
+        corner_radius: match style {
+            TaskbarStyle::FullWidth | TaskbarStyle::Classic => 0,
+            TaskbarStyle::Dock => 18,
+            TaskbarStyle::Pill | TaskbarStyle::NotchedPill => 24,
+        },
+        notched: matches!(style, TaskbarStyle::NotchedPill),
     }
 }
 
@@ -657,10 +700,10 @@ fn discover_snapshot() -> Result<Snapshot, PlatformError> {
 mod tests {
     use super::{
         AppBarEdge, VirtualDesktopBackend, VirtualDesktopProvider, WindowsBuild,
-        WindowsVirtualDesktopProvider, plan_appbar_reservation, screen_from_geometry,
-        select_virtual_desktop_backend, validated_virtual_desktop_status,
+        WindowsVirtualDesktopProvider, plan_appbar_reservation, plan_taskbar_layout,
+        screen_from_geometry, select_virtual_desktop_backend, validated_virtual_desktop_status,
     };
-    use ms_core::SupportStatus;
+    use ms_core::{SupportStatus, TaskbarStyle};
 
     #[test]
     fn preserves_negative_virtual_desktop_coordinates() {
@@ -695,6 +738,31 @@ mod tests {
         assert_eq!(reservation.y, 1816);
         assert_eq!(reservation.width, 1200);
         assert_eq!(reservation.height, 64);
+    }
+
+    #[test]
+    fn plans_all_taskbar_styles_from_one_reserved_appbar_band() {
+        let screen = screen_from_geometry(
+            1,
+            "fixture://DISPLAY1".into(),
+            "Primary".into(),
+            (0, 0, 1920, 1080),
+            (0, 0, 1920, 1040),
+            96,
+            true,
+        );
+        let full_width = plan_taskbar_layout(&screen, TaskbarStyle::FullWidth);
+        let classic = plan_taskbar_layout(&screen, TaskbarStyle::Classic);
+        let dock = plan_taskbar_layout(&screen, TaskbarStyle::Dock);
+        let pill = plan_taskbar_layout(&screen, TaskbarStyle::Pill);
+        let notched = plan_taskbar_layout(&screen, TaskbarStyle::NotchedPill);
+        assert_eq!(full_width.visual.width, 1920);
+        assert_eq!(classic.visual.height, 40);
+        assert_eq!(dock.visual.width, 1888);
+        assert_eq!(pill.visual.width, 1872);
+        assert!(!pill.notched);
+        assert!(notched.notched);
+        assert_eq!(notched.reservation, pill.reservation);
     }
 
     #[test]
