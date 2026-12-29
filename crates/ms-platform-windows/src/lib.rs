@@ -363,6 +363,23 @@ pub struct AppBarWindowHost {
 }
 
 #[cfg(windows)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SurfaceLayoutState {
+    pub desktop_id: ms_core::Id,
+    pub screen_id: ms_core::Id,
+    pub style: TaskbarStyle,
+    pub layout: TaskbarLayout,
+}
+
+#[cfg(windows)]
+pub struct SurfaceAppBarController {
+    desktop_id: ms_core::Id,
+    screen_id: ms_core::Id,
+    host: AppBarWindowHost,
+    state: Option<SurfaceLayoutState>,
+}
+
+#[cfg(windows)]
 impl AppBarWindowHost {
     pub fn create() -> Result<Self, PlatformError> {
         use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, WINDOW_EX_STYLE, WS_POPUP};
@@ -446,6 +463,28 @@ impl AppBarWindowHost {
             .reposition(reservation)
     }
 
+    pub fn render_visual_rect(&self, visual: Rect) -> Result<(), PlatformError> {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SetWindowPos, HWND_TOP, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+        };
+        let ok = unsafe {
+            SetWindowPos(
+                self.hwnd,
+                Some(HWND_TOP),
+                visual.x,
+                visual.y,
+                visual.width as i32,
+                visual.height as i32,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            )
+        };
+        if ok.is_ok() {
+            Ok(())
+        } else {
+            Err(PlatformError::Win32(0))
+        }
+    }
+
     pub fn pump_pending_messages(&self) -> Vec<AppBarWindowEvent> {
         use windows::Win32::UI::Shell::{
             ABN_FULLSCREENAPP, ABN_POSCHANGED, ABN_STATECHANGE, ABN_WINDOWARRANGE,
@@ -490,6 +529,87 @@ impl AppBarWindowHost {
             self.callback_message = None;
         }
         Ok(())
+    }
+}
+
+#[cfg(windows)]
+impl SurfaceAppBarController {
+    pub fn create(desktop_id: ms_core::Id, screen_id: ms_core::Id) -> Result<Self, PlatformError> {
+        Ok(Self {
+            desktop_id,
+            screen_id,
+            host: AppBarWindowHost::create()?,
+            state: None,
+        })
+    }
+
+    pub fn state(&self) -> Option<SurfaceLayoutState> {
+        self.state.clone()
+    }
+
+    pub fn host(&self) -> &AppBarWindowHost {
+        &self.host
+    }
+
+    pub fn sync(
+        &mut self,
+        profile: &Profile,
+        snapshot: &Snapshot,
+    ) -> Result<SurfaceLayoutState, PlatformError> {
+        let operation = ApplyOperation::ConfigureSurfaceTaskbar {
+            desktop_id: self.desktop_id,
+            screen_id: self.screen_id,
+            element_id: ms_core::Id::from_u128(0),
+        };
+        validate_taskbar_preconditions(&operation, profile, snapshot)?;
+        let screen = snapshot
+            .screens
+            .iter()
+            .find(|screen| screen.id == self.screen_id)
+            .ok_or_else(|| PlatformError::MutationUnsupported("écran absent du snapshot".into()))?;
+        let style = profile
+            .elements_for_surface(self.desktop_id, self.screen_id)
+            .iter()
+            .find_map(|element| match (&element.kind, element.enabled) {
+                (ms_core::ElementKind::Taskbar { style }, true) => Some(style.clone()),
+                _ => None,
+            })
+            .unwrap_or(TaskbarStyle::FullWidth);
+        let layout = plan_taskbar_layout(screen, style.clone());
+        if self.state.is_some() {
+            self.host.reposition(layout.reservation)?;
+        } else {
+            self.host
+                .register_appbar(AppBarEdge::Bottom, 0x8001, layout.reservation)?;
+        }
+        self.host.render_visual_rect(layout.visual)?;
+        let state = SurfaceLayoutState {
+            desktop_id: self.desktop_id,
+            screen_id: self.screen_id,
+            style,
+            layout,
+        };
+        self.state = Some(state.clone());
+        Ok(state)
+    }
+
+    pub fn pump_and_sync(
+        &mut self,
+        profile: &Profile,
+        snapshot: &Snapshot,
+    ) -> Result<Vec<AppBarWindowEvent>, PlatformError> {
+        let events = self.host.pump_pending_messages();
+        if events.iter().any(|event| {
+            matches!(
+                event,
+                AppBarWindowEvent::PositionChanged
+                    | AppBarWindowEvent::DisplayChanged
+                    | AppBarWindowEvent::WorkAreaChanged
+            )
+        }) {
+            self.sync(profile, snapshot)?;
+        }
+        Ok(events)
     }
 }
 
