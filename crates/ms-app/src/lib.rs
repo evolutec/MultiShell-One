@@ -1,6 +1,6 @@
 //! Services d'application : persistance, migration et sauvegarde des profils.
 
-use ms_core::{SettingsDocument, ValidationError, migrate_json};
+use ms_core::{ApplyOperation, ApplyPlan, SettingsDocument, ValidationError, migrate_json};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -76,6 +76,130 @@ impl SettingsStore {
     }
 }
 
+pub trait ApplyExecutor {
+    fn apply(&mut self, operation: &ApplyOperation) -> Result<(), String>;
+    fn rollback(&mut self, operation: &ApplyOperation) -> Result<(), String>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum JournalEntryStatus {
+    Pending,
+    Applying,
+    Applied,
+    Failed,
+    RolledBack,
+    RollbackFailed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct JournalEntry {
+    pub operation: ApplyOperation,
+    pub status: JournalEntryStatus,
+    pub diagnostic: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ApplyJournal {
+    pub profile_id: ms_core::Id,
+    pub entries: Vec<JournalEntry>,
+    pub terminal_diagnostic: Option<String>,
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum ApplyError {
+    #[error("l'opération d'application a échoué: {0}")]
+    ApplyFailed(String),
+    #[error("le rollback a échoué: {0}")]
+    RollbackFailed(String),
+}
+
+impl ApplyJournal {
+    pub fn from_plan(plan: &ApplyPlan) -> Self {
+        Self {
+            profile_id: plan.profile_id,
+            entries: plan
+                .operations
+                .iter()
+                .cloned()
+                .map(|operation| JournalEntry {
+                    operation,
+                    status: JournalEntryStatus::Pending,
+                    diagnostic: None,
+                })
+                .collect(),
+            terminal_diagnostic: None,
+        }
+    }
+
+    pub fn execute<E: ApplyExecutor>(&mut self, executor: &mut E) -> Result<(), ApplyError> {
+        for index in 0..self.entries.len() {
+            let operation = self.entries[index].operation.clone();
+            self.entries[index].status = JournalEntryStatus::Applying;
+            match executor.apply(&operation) {
+                Ok(()) => self.entries[index].status = JournalEntryStatus::Applied,
+                Err(diagnostic) => {
+                    self.entries[index].status = JournalEntryStatus::Failed;
+                    self.entries[index].diagnostic = Some(diagnostic.clone());
+                    self.terminal_diagnostic = Some(diagnostic.clone());
+                    self.rollback_applied(executor)?;
+                    return Err(ApplyError::ApplyFailed(diagnostic));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn rollback_applied<E: ApplyExecutor>(
+        &mut self,
+        executor: &mut E,
+    ) -> Result<(), ApplyError> {
+        for entry in self.entries.iter_mut().rev() {
+            if entry.status != JournalEntryStatus::Applied {
+                continue;
+            }
+            match executor.rollback(&entry.operation) {
+                Ok(()) => entry.status = JournalEntryStatus::RolledBack,
+                Err(diagnostic) => {
+                    entry.status = JournalEntryStatus::RollbackFailed;
+                    entry.diagnostic = Some(diagnostic.clone());
+                    self.terminal_diagnostic = Some(diagnostic.clone());
+                    return Err(ApplyError::RollbackFailed(diagnostic));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ApplyJournalStore {
+    path: PathBuf,
+}
+
+impl ApplyJournalStore {
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self { path: path.into() }
+    }
+
+    pub fn load(&self) -> Result<ApplyJournal, StorageError> {
+        let raw = fs::read_to_string(&self.path)?;
+        Ok(serde_json::from_str(&raw)?)
+    }
+
+    pub fn save_atomic(&self, journal: &ApplyJournal) -> Result<(), StorageError> {
+        if let Some(parent) = self.path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let temporary = self
+            .path
+            .with_extension(format!("tmp-{}", std::process::id()));
+        let serialized = serde_json::to_string_pretty(journal)?;
+        fs::write(&temporary, format!("{serialized}\n"))?;
+        replace_file(&temporary, &self.path)?;
+        Ok(())
+    }
+}
+
 fn replace_file(temporary: &Path, destination: &Path) -> io::Result<()> {
     #[cfg(windows)]
     if destination.exists() {
@@ -87,7 +211,32 @@ fn replace_file(temporary: &Path, destination: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ms_core::{Id, Profile, Rect, SCHEMA_VERSION, Screen, SettingsDocument, VirtualDesktop};
+    use ms_core::{
+        ApplyOperation, Id, Profile, Rect, SCHEMA_VERSION, Screen, SettingsDocument, Snapshot,
+        VirtualDesktop, VirtualDesktopSnapshot,
+    };
+
+    #[derive(Default)]
+    struct MockExecutor {
+        applied: Vec<ApplyOperation>,
+        rolled_back: Vec<ApplyOperation>,
+        fail_at: Option<usize>,
+    }
+
+    impl ApplyExecutor for MockExecutor {
+        fn apply(&mut self, operation: &ApplyOperation) -> Result<(), String> {
+            if self.fail_at == Some(self.applied.len()) {
+                return Err("simulation d'échec de backend".into());
+            }
+            self.applied.push(operation.clone());
+            Ok(())
+        }
+
+        fn rollback(&mut self, operation: &ApplyOperation) -> Result<(), String> {
+            self.rolled_back.push(operation.clone());
+            Ok(())
+        }
+    }
 
     fn document() -> SettingsDocument {
         SettingsDocument {
@@ -135,6 +284,52 @@ mod tests {
         let store = SettingsStore::new(root.join("settings.json"));
         store.save_atomic(&document()).unwrap();
         assert_eq!(store.load().unwrap(), document());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn journal_rolls_back_applied_operations_in_reverse_order() {
+        let plan = ApplyPlan {
+            profile_id: Id::from_u128(1),
+            precondition_snapshot: Snapshot {
+                captured_at: "test".into(),
+                screens: vec![],
+                virtual_desktops: VirtualDesktopSnapshot::unsupported(),
+                capabilities: Default::default(),
+            },
+            operations: vec![
+                ApplyOperation::ConfigureTaskbar {
+                    element_id: Id::from_u128(10),
+                },
+                ApplyOperation::ConfigureSurfaceElement {
+                    desktop_id: Id::from_u128(20),
+                    screen_id: Id::from_u128(30),
+                    element_id: Id::from_u128(11),
+                },
+            ],
+        };
+        let mut journal = ApplyJournal::from_plan(&plan);
+        let mut executor = MockExecutor {
+            fail_at: Some(1),
+            ..Default::default()
+        };
+        assert_eq!(
+            journal.execute(&mut executor),
+            Err(ApplyError::ApplyFailed(
+                "simulation d'échec de backend".into()
+            ))
+        );
+        assert_eq!(executor.applied.len(), 1);
+        assert_eq!(executor.rolled_back, executor.applied);
+        assert_eq!(journal.entries[0].status, JournalEntryStatus::RolledBack);
+        assert_eq!(journal.entries[1].status, JournalEntryStatus::Failed);
+
+        let root =
+            std::env::temp_dir().join(format!("multi-shell-one-journal-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let store = ApplyJournalStore::new(root.join("apply-journal.json"));
+        store.save_atomic(&journal).unwrap();
+        assert_eq!(store.load().unwrap(), journal);
         let _ = fs::remove_dir_all(root);
     }
 }
