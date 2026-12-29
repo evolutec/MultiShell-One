@@ -360,8 +360,8 @@ pub struct AppBarWindowHost {
     hwnd: windows::Win32::Foundation::HWND,
     appbar: Option<AppBarRegistration>,
     callback_message: Option<u32>,
-    rendered: Option<TaskbarVisualState>,
-    previous_rendered: Option<TaskbarVisualState>,
+    rendered: Option<Box<TaskbarVisualState>>,
+    previous_rendered: Option<Box<TaskbarVisualState>>,
 }
 
 #[cfg(windows)]
@@ -389,17 +389,90 @@ pub struct SurfaceAppBarController {
 }
 
 #[cfg(windows)]
+unsafe extern "system" fn taskbar_wnd_proc(
+    hwnd: windows::Win32::Foundation::HWND,
+    message: u32,
+    wparam: windows::Win32::Foundation::WPARAM,
+    lparam: windows::Win32::Foundation::LPARAM,
+) -> windows::Win32::Foundation::LRESULT {
+    use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, PAINTSTRUCT};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DefWindowProcW, GetWindowLongPtrW, GWLP_USERDATA, WM_PAINT,
+    };
+    if message == WM_PAINT {
+        let mut paint = PAINTSTRUCT::default();
+        let hdc = unsafe { BeginPaint(hwnd, &mut paint) };
+        let state = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const TaskbarVisualState;
+        if !state.is_null() {
+            unsafe { paint_taskbar_hdc(hdc, &*state) };
+        }
+        unsafe { EndPaint(hwnd, &paint) };
+        return windows::Win32::Foundation::LRESULT(0);
+    }
+    unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+}
+
+#[cfg(windows)]
+unsafe fn paint_taskbar_hdc(
+    hdc: windows::Win32::Graphics::Gdi::HDC,
+    state: &TaskbarVisualState,
+) {
+    use windows::Win32::Foundation::{COLORREF, RECT};
+    use windows::Win32::Graphics::Gdi::{
+        CreateSolidBrush, DeleteObject, FillRect, HGDIOBJ, RoundRect,
+    };
+    let rect = RECT {
+        left: 0,
+        top: 0,
+        right: state.layout.visual.width as i32,
+        bottom: state.layout.visual.height as i32,
+    };
+    let brush = unsafe { CreateSolidBrush(COLORREF(0x00232220)) };
+    if matches!(state.style, TaskbarStyle::FullWidth | TaskbarStyle::Classic) {
+        unsafe { FillRect(hdc, &rect, brush) };
+    } else {
+        unsafe {
+            let _ = RoundRect(
+                hdc,
+                rect.left,
+                rect.top,
+                rect.right,
+                rect.bottom,
+                state.layout.corner_radius as i32 * 2,
+                state.layout.corner_radius as i32 * 2,
+            );
+        }
+    }
+    unsafe {
+        let _ = DeleteObject(HGDIOBJ(brush.0));
+    }
+}
+
+#[cfg(windows)]
 impl AppBarWindowHost {
     pub fn create() -> Result<Self, PlatformError> {
-        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, WINDOW_EX_STYLE, WS_POPUP};
+        use windows::Win32::Foundation::HINSTANCE;
+        use windows::Win32::Graphics::Gdi::HBRUSH;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, RegisterClassW, WNDCLASSW, WINDOW_EX_STYLE, WS_POPUP,
+        };
         use windows::core::PCWSTR;
         let class = [
+            b'M' as u16,
             b'S' as u16,
+            b'O' as u16,
+            b'_' as u16,
             b'T' as u16,
-            b'A' as u16,
-            b'T' as u16,
-            b'I' as u16,
-            b'C' as u16,
+            b'a' as u16,
+            b's' as u16,
+            b'k' as u16,
+            b'b' as u16,
+            b'a' as u16,
+            b'r' as u16,
+            b'H' as u16,
+            b'o' as u16,
+            b's' as u16,
+            b't' as u16,
             0,
         ];
         let title = [
@@ -415,6 +488,16 @@ impl AppBarWindowHost {
             b'l' as u16,
             0,
         ];
+        let window_class = WNDCLASSW {
+            lpfnWndProc: Some(taskbar_wnd_proc),
+            hInstance: HINSTANCE::default(),
+            hbrBackground: HBRUSH::default(),
+            lpszClassName: PCWSTR(class.as_ptr()),
+            ..Default::default()
+        };
+        unsafe {
+            let _ = RegisterClassW(&window_class);
+        }
         let hwnd = unsafe {
             CreateWindowExW(
                 WINDOW_EX_STYLE(0),
@@ -546,13 +629,26 @@ impl AppBarWindowHost {
             let _ = InvalidateRect(Some(self.hwnd), Some(&mut rect), false);
             let _ = UpdateWindow(self.hwnd);
         }
-        let visual = TaskbarVisualState { style, layout };
+        let visual = Box::new(TaskbarVisualState { style, layout });
         self.previous_rendered = self.rendered.replace(visual);
+        if let Some(rendered) = self.rendered.as_deref() {
+            use windows::Win32::UI::WindowsAndMessaging::{
+                SetWindowLongPtrW, GWLP_USERDATA,
+            };
+            unsafe {
+                SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, rendered as *const _ as isize);
+            }
+        }
+        unsafe {
+            use windows::Win32::Graphics::Gdi::{InvalidateRect, UpdateWindow};
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+            let _ = UpdateWindow(self.hwnd);
+        }
         Ok(())
     }
 
     pub fn rendered_state(&self) -> Option<&TaskbarVisualState> {
-        self.rendered.as_ref()
+        self.rendered.as_deref()
     }
 
     pub fn rollback_visual(&mut self) -> Result<(), PlatformError> {
