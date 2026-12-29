@@ -70,6 +70,46 @@ pub struct PreviewVisualElement {
     pub taskbar_style: Option<TaskbarStyle>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rgba(pub u8, pub u8, pub u8, pub u8);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PreviewDrawCommand {
+    Wallpaper {
+        screen_id: Id,
+        bounds: Rect,
+        source: Option<String>,
+        fallback: Rgba,
+    },
+    Taskbar {
+        screen_id: Id,
+        bounds: Rect,
+        style: TaskbarStyle,
+    },
+    SurfaceZone {
+        screen_id: Id,
+        kind: PreviewVisualKind,
+        bounds: Rect,
+        fill: Rgba,
+    },
+    SelectionHalo {
+        screen_id: Id,
+        bounds: Rect,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreviewRenderScene {
+    pub desktop_id: Id,
+    pub commands: Vec<PreviewDrawCommand>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettingsNavigation {
+    pub selection: SelectionPath,
+    pub section: SettingsSection,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct PreviewModel {
     pub selection: Option<SelectionPath>,
@@ -102,6 +142,84 @@ impl PreviewModel {
 
     pub fn select(&mut self, path: SelectionPath) {
         self.selection = Some(path);
+    }
+
+    pub fn render_scene(
+        &self,
+        profile: &Profile,
+        preview: &VirtualDesktopPreview,
+    ) -> PreviewRenderScene {
+        let mut commands = Vec::with_capacity(preview.elements.len() + 1);
+        for visual in &preview.elements {
+            let selected = self.selection.as_ref().is_some_and(|selection| {
+                selection.desktop_id == Some(preview.desktop_id)
+                    && selection.screen_id == Some(visual.screen_id)
+                    && selection.element_id == visual.configured_element_id
+            });
+            match visual.kind {
+                PreviewVisualKind::Wallpaper => {
+                    let source = configured_property(
+                        profile,
+                        preview.desktop_id,
+                        visual.screen_id,
+                        visual.configured_element_id,
+                        &["path", "source", "wallpaper"],
+                    );
+                    commands.push(PreviewDrawCommand::Wallpaper {
+                        screen_id: visual.screen_id,
+                        bounds: visual.bounds,
+                        source,
+                        fallback: Rgba(27, 35, 52, 255),
+                    });
+                }
+                PreviewVisualKind::Taskbar => commands.push(PreviewDrawCommand::Taskbar {
+                    screen_id: visual.screen_id,
+                    bounds: visual.bounds,
+                    style: visual
+                        .taskbar_style
+                        .clone()
+                        .unwrap_or(TaskbarStyle::FullWidth),
+                }),
+                kind => commands.push(PreviewDrawCommand::SurfaceZone {
+                    screen_id: visual.screen_id,
+                    kind,
+                    bounds: visual.bounds,
+                    fill: zone_fill(kind),
+                }),
+            }
+            if selected {
+                commands.push(PreviewDrawCommand::SelectionHalo {
+                    screen_id: visual.screen_id,
+                    bounds: visual.bounds,
+                });
+            }
+        }
+        PreviewRenderScene {
+            desktop_id: preview.desktop_id,
+            commands,
+        }
+    }
+
+    pub fn activate_visual(
+        &mut self,
+        profile: &Profile,
+        preview: &VirtualDesktopPreview,
+        x: i32,
+        y: i32,
+    ) -> Option<SettingsNavigation> {
+        let visual = self.hit_test_visual(preview, x, y)?;
+        let section = visual_section(visual.kind);
+        let navigation = SettingsNavigation {
+            selection: SelectionPath {
+                profile_id: profile.id,
+                desktop_id: Some(preview.desktop_id),
+                screen_id: Some(visual.screen_id),
+                element_id: visual.configured_element_id,
+            },
+            section,
+        };
+        self.select(navigation.selection.clone());
+        Some(navigation)
     }
 
     pub fn taskbar_layout(
@@ -350,6 +468,51 @@ impl PreviewModel {
             .rev()
             .find(|element| element.bounds.contains(x, y))
             .cloned()
+    }
+}
+
+fn configured_property(
+    profile: &Profile,
+    desktop_id: Id,
+    screen_id: Id,
+    element_id: Option<Id>,
+    names: &[&str],
+) -> Option<String> {
+    let element_id = element_id?;
+    profile
+        .elements_for_surface(desktop_id, screen_id)
+        .iter()
+        .find(|element| element.id == element_id)
+        .and_then(|element| {
+            names
+                .iter()
+                .find_map(|name| element.properties.get(*name).cloned())
+        })
+}
+
+fn zone_fill(kind: PreviewVisualKind) -> Rgba {
+    match kind {
+        PreviewVisualKind::Start => Rgba(55, 65, 85, 235),
+        PreviewVisualKind::Apps => Rgba(79, 70, 229, 235),
+        PreviewVisualKind::Pills => Rgba(14, 116, 144, 235),
+        PreviewVisualKind::NotificationArea => Rgba(71, 85, 105, 235),
+        PreviewVisualKind::Widgets => Rgba(30, 41, 59, 220),
+        PreviewVisualKind::Clock => Rgba(15, 23, 42, 235),
+        PreviewVisualKind::Wallpaper | PreviewVisualKind::Taskbar => Rgba(0, 0, 0, 0),
+    }
+}
+
+fn visual_section(kind: PreviewVisualKind) -> SettingsSection {
+    match kind {
+        PreviewVisualKind::Wallpaper => SettingsSection::Wallpaper,
+        PreviewVisualKind::Start => SettingsSection::Start,
+        PreviewVisualKind::Apps => SettingsSection::Plugins,
+        PreviewVisualKind::Taskbar => SettingsSection::Taskbar,
+        PreviewVisualKind::Pills => SettingsSection::Pills,
+        PreviewVisualKind::NotificationArea | PreviewVisualKind::Clock => {
+            SettingsSection::NotificationArea
+        }
+        PreviewVisualKind::Widgets => SettingsSection::Plugins,
     }
 }
 

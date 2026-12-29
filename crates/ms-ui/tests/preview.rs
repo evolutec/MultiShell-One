@@ -2,7 +2,7 @@ use ms_core::{
     Capabilities, Element, ElementKind, Id, Profile, Rect, Screen, Snapshot, SurfaceConfig,
     VirtualDesktop, VirtualDesktopSnapshot,
 };
-use ms_ui::{PreviewModel, PreviewVisualKind, SettingsSection};
+use ms_ui::{PreviewDrawCommand, PreviewModel, PreviewVisualKind, SettingsSection};
 use std::collections::BTreeMap;
 
 #[test]
@@ -178,18 +178,34 @@ fn desktop_preview_preserves_two_screen_geometry_and_routes_hits() {
         surfaces: vec![SurfaceConfig {
             desktop_id,
             screen_id: right_id,
-            elements: vec![Element {
-                id: Id::from_u128(54),
-                kind: ElementKind::Wallpaper,
-                bounds: Rect {
-                    x: 0,
-                    y: 0,
-                    width: 1920,
-                    height: 1040,
+            elements: vec![
+                Element {
+                    id: Id::from_u128(54),
+                    kind: ElementKind::Wallpaper,
+                    bounds: Rect {
+                        x: 0,
+                        y: 0,
+                        width: 1920,
+                        height: 1040,
+                    },
+                    enabled: true,
+                    properties: BTreeMap::from([("path".into(), "wallpapers/aurora.webp".into())]),
                 },
-                enabled: true,
-                properties: BTreeMap::new(),
-            }],
+                Element {
+                    id: Id::from_u128(55),
+                    kind: ElementKind::Taskbar {
+                        style: ms_core::TaskbarStyle::NotchedPill,
+                    },
+                    bounds: Rect {
+                        x: 0,
+                        y: 1000,
+                        width: 1920,
+                        height: 80,
+                    },
+                    enabled: true,
+                    properties: BTreeMap::new(),
+                },
+            ],
         }],
     };
     let snapshot = Snapshot {
@@ -206,7 +222,7 @@ fn desktop_preview_preserves_two_screen_geometry_and_routes_hits() {
             ..Capabilities::default()
         },
     };
-    let preview = PreviewModel::default();
+    let mut preview = PreviewModel::default();
     let scene = preview
         .desktop_preview(
             &profile,
@@ -248,7 +264,7 @@ fn desktop_preview_preserves_two_screen_geometry_and_routes_hits() {
     let taskbar = scene
         .elements
         .iter()
-        .find(|element| element.kind == PreviewVisualKind::Taskbar)
+        .find(|element| element.kind == PreviewVisualKind::Taskbar && element.screen_id == right_id)
         .cloned()
         .expect("zone taskbar");
     assert_eq!(
@@ -258,4 +274,28 @@ fn desktop_preview_preserves_two_screen_geometry_and_routes_hits() {
             .kind,
         PreviewVisualKind::Taskbar
     );
+    assert_eq!(
+        taskbar.taskbar_style,
+        Some(ms_core::TaskbarStyle::NotchedPill)
+    );
+    let rendered = preview.render_scene(&profile, &scene);
+    assert!(rendered.commands.iter().any(|command| matches!(
+        command,
+        PreviewDrawCommand::Wallpaper {
+            source: Some(source),
+            ..
+        } if source == "wallpapers/aurora.webp"
+    )));
+    assert!(rendered.commands.iter().any(|command| matches!(
+        command,
+        PreviewDrawCommand::Taskbar {
+            style: ms_core::TaskbarStyle::NotchedPill,
+            ..
+        }
+    )));
+    let navigation = preview
+        .activate_visual(&profile, &scene, taskbar.bounds.x + 2, taskbar.bounds.y + 2)
+        .expect("ouverture de la configuration taskbar");
+    assert_eq!(navigation.section, SettingsSection::Taskbar);
+    assert_eq!(navigation.selection.element_id, Some(Id::from_u128(55)));
 }
