@@ -19,6 +19,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 tracing = "0.1"
+redb = "2"
 ms-core = { path = "crates/ms-core" }
 ms-platform-windows = { path = "crates/ms-platform-windows" }
 ms-ui = { path = "crates/ms-ui" }

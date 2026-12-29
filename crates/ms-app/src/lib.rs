@@ -8,6 +8,7 @@ use ms_platform_windows::AppBarWindowEvent;
 use ms_platform_windows::ShellApplyProvider;
 #[cfg(windows)]
 use ms_platform_windows::{FlyoutKind, SurfaceAppBarController};
+use redb::{Database, TableDefinition};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -126,6 +127,8 @@ pub enum StorageError {
     Validation(#[from] ValidationError),
     #[error("le document migré est invalide: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("erreur de base embarquée: {0}")]
+    Database(String),
 }
 
 #[derive(Debug, Clone)]
@@ -182,6 +185,95 @@ impl SettingsStore {
         let backup = self.backup_dir.join(format!("settings-{timestamp}.json"));
         fs::copy(&self.path, &backup)?;
         Ok(backup)
+    }
+}
+
+const STATE_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("state");
+
+/// Stockage local transactionnel pur Rust. Le JSON reste disponible pour
+/// import/export et récupération manuelle ; redb devient la source durable.
+#[derive(Debug, Clone)]
+pub struct EmbeddedStateStore {
+    path: PathBuf,
+}
+
+impl EmbeddedStateStore {
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self { path: path.into() }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn database(&self) -> Result<Database, StorageError> {
+        if let Some(parent) = self.path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        Database::create(&self.path).map_err(|error| StorageError::Database(error.to_string()))
+    }
+
+    pub fn save_document(&self, document: &SettingsDocument) -> Result<(), StorageError> {
+        document.validate()?;
+        let payload = serde_json::to_vec(document)?;
+        self.write_payload("settings_document", &payload)
+    }
+
+    pub fn load_document(&self) -> Result<Option<SettingsDocument>, StorageError> {
+        self.read_payload("settings_document")?
+            .map(|payload| {
+                let document: SettingsDocument = serde_json::from_slice(&payload)?;
+                document.validate()?;
+                Ok(document)
+            })
+            .transpose()
+    }
+
+    pub fn save_journal(&self, journal: &ApplyJournal) -> Result<(), StorageError> {
+        let payload = serde_json::to_vec(journal)?;
+        self.write_payload(&format!("journal:{}", journal.profile_id.value()), &payload)
+    }
+
+    pub fn load_journal(
+        &self,
+        profile_id: ms_core::Id,
+    ) -> Result<Option<ApplyJournal>, StorageError> {
+        self.read_payload(&format!("journal:{}", profile_id.value()))?
+            .map(|payload| Ok(serde_json::from_slice(&payload)?))
+            .transpose()
+    }
+
+    fn write_payload(&self, key: &str, payload: &[u8]) -> Result<(), StorageError> {
+        let database = self.database()?;
+        let transaction = database
+            .begin_write()
+            .map_err(|error| StorageError::Database(error.to_string()))?;
+        {
+            let mut table = transaction
+                .open_table(STATE_TABLE)
+                .map_err(|error| StorageError::Database(error.to_string()))?;
+            table
+                .insert(key, payload)
+                .map_err(|error| StorageError::Database(error.to_string()))?;
+        }
+        transaction
+            .commit()
+            .map_err(|error| StorageError::Database(error.to_string()))?;
+        Ok(())
+    }
+
+    fn read_payload(&self, key: &str) -> Result<Option<Vec<u8>>, StorageError> {
+        let database = self.database()?;
+        let transaction = database
+            .begin_read()
+            .map_err(|error| StorageError::Database(error.to_string()))?;
+        let table = transaction
+            .open_table(STATE_TABLE)
+            .map_err(|error| StorageError::Database(error.to_string()))?;
+        let value = table
+            .get(key)
+            .map_err(|error| StorageError::Database(error.to_string()))?;
+        Ok(value.map(|value| value.value().to_vec()))
     }
 }
 
@@ -439,6 +531,32 @@ mod tests {
         let store = SettingsStore::new(root.join("settings.json"));
         store.save_atomic(&document()).unwrap();
         assert_eq!(store.load().unwrap(), document());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn embedded_store_round_trips_document_and_journal() {
+        let root =
+            std::env::temp_dir().join(format!("multi-shell-one-redb-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let store = EmbeddedStateStore::new(root.join("state.redb"));
+        let settings = document();
+        store.save_document(&settings).unwrap();
+        assert_eq!(store.load_document().unwrap(), Some(settings));
+
+        let plan = ApplyPlan {
+            profile_id: Id::from_u128(1),
+            precondition_snapshot: Snapshot {
+                captured_at: "redb-test".into(),
+                screens: vec![],
+                virtual_desktops: VirtualDesktopSnapshot::unsupported(),
+                capabilities: Default::default(),
+            },
+            operations: vec![],
+        };
+        let journal = ApplyJournal::from_plan(&plan);
+        store.save_journal(&journal).unwrap();
+        assert_eq!(store.load_journal(plan.profile_id).unwrap(), Some(journal));
         let _ = fs::remove_dir_all(root);
     }
 

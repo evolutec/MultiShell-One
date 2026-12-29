@@ -46,6 +46,27 @@ pub struct VirtualDesktopPreview {
     pub desktop_id: Id,
     pub canvas_bounds: Rect,
     pub screens: Vec<PreviewScreenFrame>,
+    pub elements: Vec<PreviewVisualElement>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreviewVisualKind {
+    Wallpaper,
+    Start,
+    Apps,
+    Taskbar,
+    Pills,
+    NotificationArea,
+    Widgets,
+    Clock,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PreviewVisualElement {
+    pub screen_id: Id,
+    pub kind: PreviewVisualKind,
+    pub bounds: Rect,
+    pub configured_element_id: Option<Id>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -133,7 +154,7 @@ impl PreviewModel {
         let content_height = (source_height * scale).round() as u32;
         let origin_x = viewport.x + (viewport.width.saturating_sub(content_width) / 2) as i32;
         let origin_y = viewport.y + (viewport.height.saturating_sub(content_height) / 2) as i32;
-        let frames = screens
+        let frames: Vec<PreviewScreenFrame> = screens
             .iter()
             .map(|screen| PreviewScreenFrame {
                 screen_id: screen.id,
@@ -147,6 +168,110 @@ impl PreviewModel {
                 scale,
             })
             .collect();
+        let mut elements = Vec::new();
+        for frame in &frames {
+            let surface_elements = profile.elements_for_surface(desktop_id, frame.screen_id);
+            let find_id = |matches: fn(&ElementKind) -> bool| {
+                surface_elements
+                    .iter()
+                    .find(|element| element.enabled && matches(&element.kind))
+                    .map(|element| element.id)
+            };
+            let bounds = frame.canvas_bounds;
+            let taskbar_height = (bounds.height / 10).max(24);
+            let taskbar = Rect {
+                x: bounds.x + bounds.width as i32 / 5,
+                y: bounds.y + bounds.height as i32 - taskbar_height as i32,
+                width: bounds.width * 3 / 5,
+                height: taskbar_height,
+            };
+            let pill = Rect {
+                x: taskbar.x + taskbar.width as i32 / 3,
+                y: taskbar.y + 4,
+                width: taskbar.width / 3,
+                height: taskbar.height.saturating_sub(8),
+            };
+            let notification = Rect {
+                x: taskbar.x + taskbar.width as i32 - taskbar.width as i32 / 4,
+                y: taskbar.y + 4,
+                width: taskbar.width / 4,
+                height: taskbar.height.saturating_sub(8),
+            };
+            elements.extend([
+                PreviewVisualElement {
+                    screen_id: frame.screen_id,
+                    kind: PreviewVisualKind::Wallpaper,
+                    bounds,
+                    configured_element_id: find_id(|kind| matches!(kind, ElementKind::Wallpaper)),
+                },
+                PreviewVisualElement {
+                    screen_id: frame.screen_id,
+                    kind: PreviewVisualKind::Start,
+                    bounds: Rect {
+                        x: bounds.x + 16,
+                        y: taskbar.y + 4,
+                        width: 28,
+                        height: taskbar.height.saturating_sub(8),
+                    },
+                    configured_element_id: find_id(|kind| matches!(kind, ElementKind::StartPanel)),
+                },
+                PreviewVisualElement {
+                    screen_id: frame.screen_id,
+                    kind: PreviewVisualKind::Apps,
+                    bounds: Rect {
+                        x: taskbar.x + 12,
+                        y: taskbar.y + 4,
+                        width: taskbar.width / 4,
+                        height: taskbar.height.saturating_sub(8),
+                    },
+                    configured_element_id: find_id(|kind| matches!(kind, ElementKind::PluginApp)),
+                },
+                PreviewVisualElement {
+                    screen_id: frame.screen_id,
+                    kind: PreviewVisualKind::Taskbar,
+                    bounds: taskbar,
+                    configured_element_id: find_id(|kind| {
+                        matches!(kind, ElementKind::Taskbar { .. })
+                    }),
+                },
+                PreviewVisualElement {
+                    screen_id: frame.screen_id,
+                    kind: PreviewVisualKind::Pills,
+                    bounds: pill,
+                    configured_element_id: find_id(|kind| matches!(kind, ElementKind::Pills)),
+                },
+                PreviewVisualElement {
+                    screen_id: frame.screen_id,
+                    kind: PreviewVisualKind::NotificationArea,
+                    bounds: notification,
+                    configured_element_id: find_id(|kind| {
+                        matches!(kind, ElementKind::NotificationArea)
+                    }),
+                },
+                PreviewVisualElement {
+                    screen_id: frame.screen_id,
+                    kind: PreviewVisualKind::Widgets,
+                    bounds: Rect {
+                        x: bounds.x + bounds.width as i32 - bounds.width as i32 / 3,
+                        y: bounds.y + 16,
+                        width: bounds.width / 3 - 24,
+                        height: bounds.height / 5,
+                    },
+                    configured_element_id: None,
+                },
+                PreviewVisualElement {
+                    screen_id: frame.screen_id,
+                    kind: PreviewVisualKind::Clock,
+                    bounds: Rect {
+                        x: notification.x + notification.width as i32 / 2,
+                        y: notification.y,
+                        width: notification.width / 2,
+                        height: notification.height,
+                    },
+                    configured_element_id: None,
+                },
+            ]);
+        }
         Some(VirtualDesktopPreview {
             desktop_id,
             canvas_bounds: Rect {
@@ -156,6 +281,7 @@ impl PreviewModel {
                 height: content_height,
             },
             screens: frames,
+            elements,
         })
     }
 
@@ -191,6 +317,20 @@ impl PreviewModel {
                 local_y - frame.source_bounds.y,
             )
         })
+    }
+
+    pub fn hit_test_visual(
+        &self,
+        preview: &VirtualDesktopPreview,
+        x: i32,
+        y: i32,
+    ) -> Option<PreviewVisualElement> {
+        preview
+            .elements
+            .iter()
+            .rev()
+            .find(|element| element.bounds.contains(x, y))
+            .copied()
     }
 }
 

@@ -2,7 +2,7 @@ use ms_core::{
     Capabilities, Element, ElementKind, Id, Profile, Rect, Screen, Snapshot, SurfaceConfig,
     VirtualDesktop, VirtualDesktopSnapshot,
 };
-use ms_ui::{PreviewModel, SettingsSection};
+use ms_ui::{PreviewModel, PreviewVisualKind, SettingsSection};
 use std::collections::BTreeMap;
 
 #[test]
@@ -233,4 +233,29 @@ fn desktop_preview_preserves_two_screen_geometry_and_routes_hits() {
         .expect("hit sur le second écran");
     assert_eq!(hit.element_id, Id::from_u128(54));
     assert_eq!(hit.section, SettingsSection::Wallpaper);
+    for kind in [
+        PreviewVisualKind::Wallpaper,
+        PreviewVisualKind::Start,
+        PreviewVisualKind::Apps,
+        PreviewVisualKind::Taskbar,
+        PreviewVisualKind::Pills,
+        PreviewVisualKind::NotificationArea,
+        PreviewVisualKind::Widgets,
+        PreviewVisualKind::Clock,
+    ] {
+        assert!(scene.elements.iter().any(|element| element.kind == kind));
+    }
+    let taskbar = scene
+        .elements
+        .iter()
+        .find(|element| element.kind == PreviewVisualKind::Taskbar)
+        .copied()
+        .expect("zone taskbar");
+    assert_eq!(
+        preview
+            .hit_test_visual(&scene, taskbar.bounds.x + 2, taskbar.bounds.y + 2)
+            .expect("hit visuel taskbar")
+            .kind,
+        PreviewVisualKind::Taskbar
+    );
 }
