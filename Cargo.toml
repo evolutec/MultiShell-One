@@ -5,6 +5,7 @@ members = [
   "crates/ms-platform-windows",
   "crates/ms-ui",
   "crates/ms-app",
+  "crates/ms-test-fixtures",
 ]
 
 [workspace.package]
