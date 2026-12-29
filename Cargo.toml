@@ -4,6 +4,7 @@ members = [
   "crates/ms-core",
   "crates/ms-platform-windows",
   "crates/ms-ui",
+  "crates/ms-renderer-windows",
   "crates/ms-app",
   "crates/ms-test-fixtures",
 ]
