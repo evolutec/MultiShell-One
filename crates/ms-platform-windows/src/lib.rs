@@ -2,7 +2,7 @@
 //! Les mutations du shell seront ajoutées derrière des ports distincts.
 
 use ms_core::SupportStatus;
-use ms_core::{Rect, Screen, Snapshot, VirtualDesktopSnapshot};
+use ms_core::{ApplyOperation, Rect, Screen, Snapshot, VirtualDesktopSnapshot};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -13,6 +13,8 @@ pub enum PlatformError {
     Win32(u32),
     #[error("l'énumération des bureaux virtuels a échoué: {0}")]
     VirtualDesktop(String),
+    #[error("la mutation du shell Windows n'est pas encore disponible: {0}")]
+    MutationUnsupported(String),
 }
 
 pub trait PlatformSnapshotProvider {
@@ -21,6 +23,34 @@ pub trait PlatformSnapshotProvider {
 
 pub trait VirtualDesktopProvider {
     fn snapshot(&self) -> Result<VirtualDesktopSnapshot, PlatformError>;
+}
+
+pub trait ShellApplyProvider {
+    fn apply_operation(&mut self, operation: &ApplyOperation) -> Result<(), PlatformError>;
+    fn rollback_operation(&mut self, operation: &ApplyOperation) -> Result<(), PlatformError>;
+}
+
+#[derive(Debug, Default)]
+pub struct WindowsShellApplyProvider;
+
+impl ShellApplyProvider for WindowsShellApplyProvider {
+    fn apply_operation(&mut self, operation: &ApplyOperation) -> Result<(), PlatformError> {
+        Err(PlatformError::MutationUnsupported(format!(
+            "opération {:?}, cible {:?}, élément {:?}",
+            operation,
+            operation.surface_target(),
+            operation.element_id()
+        )))
+    }
+
+    fn rollback_operation(&mut self, operation: &ApplyOperation) -> Result<(), PlatformError> {
+        Err(PlatformError::MutationUnsupported(format!(
+            "rollback de l'opération {:?}, cible {:?}, élément {:?}",
+            operation,
+            operation.surface_target(),
+            operation.element_id()
+        )))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

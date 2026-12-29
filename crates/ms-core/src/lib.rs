@@ -226,6 +226,42 @@ pub enum ApplyOperation {
     },
 }
 
+impl ApplyOperation {
+    pub fn element_id(&self) -> Id {
+        match self {
+            Self::SetWallpaper { element_id }
+            | Self::ConfigureTaskbar { element_id }
+            | Self::ConfigureElement { element_id }
+            | Self::SetSurfaceWallpaper { element_id, .. }
+            | Self::ConfigureSurfaceTaskbar { element_id, .. }
+            | Self::ConfigureSurfaceElement { element_id, .. } => *element_id,
+        }
+    }
+
+    pub fn surface_target(&self) -> Option<(Id, Id)> {
+        match self {
+            Self::SetSurfaceWallpaper {
+                desktop_id,
+                screen_id,
+                ..
+            }
+            | Self::ConfigureSurfaceTaskbar {
+                desktop_id,
+                screen_id,
+                ..
+            }
+            | Self::ConfigureSurfaceElement {
+                desktop_id,
+                screen_id,
+                ..
+            } => Some((*desktop_id, *screen_id)),
+            Self::SetWallpaper { .. }
+            | Self::ConfigureTaskbar { .. }
+            | Self::ConfigureElement { .. } => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApplyPlan {
     pub profile_id: Id,
