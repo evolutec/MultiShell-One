@@ -593,6 +593,8 @@ mod tests {
                 screens: vec![],
                 virtual_desktops: VirtualDesktopSnapshot::unsupported(),
                 capabilities: Default::default(),
+                observed_elements: Vec::new(),
+                observed_elements_complete: false,
             },
             operations: vec![],
         };
@@ -630,6 +632,8 @@ mod tests {
                 screens: vec![],
                 virtual_desktops: VirtualDesktopSnapshot::unsupported(),
                 capabilities: Default::default(),
+                observed_elements: Vec::new(),
+                observed_elements_complete: false,
             },
             operations: vec![
                 ApplyOperation::ConfigureTaskbar {

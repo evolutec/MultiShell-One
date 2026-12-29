@@ -31,3 +31,5 @@ cargo run -p multi-shell-one
 ```
 
 La cible finale est Windows ; l’exécution hors Windows conserve un diagnostic explicite et ne simule pas une découverte système.
+
+Sous Windows, `cargo run -p multi-shell-one` démarre une taskbar de développement par écran, sans réserver de zone de travail. Son bouton « Config » ouvre la fenêtre de personnalisation avec le preview interactif du bureau.

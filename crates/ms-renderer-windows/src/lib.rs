@@ -1,8 +1,10 @@
-//! Renderer Windows réel pour la scène Settings de MultiShell-One.
+//! Renderer Windows réel pour la scène de configuration MultiShell-One.
 //!
-//! La crate traduit le modèle portable `ms-ui` en une fenêtre HWND autonome.
-//! Aucun état de configuration n'est modifié par le renderer : les clics sont
-//! remontés à l'orchestrateur, qui décide ensuite de la commande réversible.
+//! Interface moderne sans sidebar :
+//! - Header compact (emplacement logo à gauche, boutons Réglages / Statut à droite)
+//! - Bandeau horizontal des bureaux virtuels Windows 11
+//! - Aperçu côte à côte de tous les écrans avec fond d'écran réel (cache WIC)
+//! - Menu de personnalisation au clic droit sur Start, Taskbar, Pills ou Tray.
 
 use thiserror::Error;
 
@@ -10,6 +12,8 @@ use thiserror::Error;
 pub enum RendererError {
     #[error("le renderer Settings Windows n'est disponible que sur Windows")]
     UnsupportedHost,
+    #[error("impossible de construire le preview Settings pour la sélection courante")]
+    PreviewUnavailable,
     #[cfg(windows)]
     #[error("la création de la fenêtre Settings a échoué (code {0})")]
     Win32(u32),
@@ -18,32 +22,33 @@ pub enum RendererError {
 #[cfg(windows)]
 mod windows_renderer {
     use super::RendererError;
-    use ms_core::{Profile, Rect, TaskbarStyle};
-    use ms_ui::{
-        PreviewDrawCommand, PreviewModel, PreviewRenderScene, PreviewVisualKind, Rgba,
-        SettingsNavigation, VirtualDesktopPreview,
+    use ms_core::{ElementKind, Id, Profile, Rect, Screen, Snapshot, TaskbarStyle};
+    use ms_ui::{Rgba, SettingsNavigation};
+    use std::collections::BTreeMap;
+    use windows::Win32::Foundation::{
+        COLORREF, GENERIC_READ, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
     };
-    use windows::Win32::Foundation::{COLORREF, GENERIC_READ, HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows::Win32::Graphics::Gdi::{
         BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, CreateCompatibleDC,
-        CreateDIBSection, CreateSolidBrush, DIB_RGB_COLORS, DeleteDC, DeleteObject, EndPaint,
-        FillRect, FrameRect, GetObjectW, HBITMAP, HDC, HGDIOBJ, PAINTSTRUCT, SRCCOPY, SelectObject,
-        StretchBlt,
+        CreateDIBSection, CreateFontW, CreatePen, CreateSolidBrush, DIB_RGB_COLORS, DeleteDC,
+        DeleteObject, EndPaint, FillRect, FrameRect, GetObjectW, HALFTONE, HBITMAP, HDC, HFONT,
+        HGDIOBJ, InvalidateRect, PAINTSTRUCT, PS_SOLID, RoundRect, SRCCOPY, SelectObject, SetBkMode,
+        SetStretchBltMode, SetTextColor, StretchBlt, TRANSPARENT, TextOutW, UpdateWindow,
     };
-    use windows::Win32::Graphics::Imaging::IWICImagingFactory;
     use windows::Win32::Graphics::Imaging::{
-        CLSID_WICImagingFactory, GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone,
-        WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnLoad,
+        CLSID_WICImagingFactory, GUID_WICPixelFormat32bppBGRA, IWICImagingFactory,
+        WICBitmapDitherTypeNone, WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnLoad,
     };
     use windows::Win32::System::Com::{
         CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
-        GetWindowLongPtrW, MSG, PM_REMOVE, PeekMessageW, PostMessageW, RegisterClassW, SW_HIDE,
-        SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-        WINDOW_EX_STYLE, WM_LBUTTONDOWN, WM_NCDESTROY, WM_PAINT, WNDCLASSW, WS_EX_NOACTIVATE,
-        WS_EX_TOOLWINDOW, WS_POPUP,
+        CreateWindowExW,         DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
+        GetClientRect, GetWindowLongPtrW, MSG, PM_REMOVE, PeekMessageW, PostMessageW,
+        RegisterClassW, SPI_GETDESKWALLPAPER, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER,
+        SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, WINDOW_EX_STYLE,
+        WM_CLOSE, WM_LBUTTONDOWN, WM_NCDESTROY, WM_PAINT, WM_RBUTTONDOWN, WNDCLASSW,
+        WS_OVERLAPPEDWINDOW,
     };
     use windows::core::PCWSTR;
 
@@ -84,13 +89,167 @@ mod windows_renderer {
         b'O' as u16,
         b'n' as u16,
         b'e' as u16,
+        b' ' as u16,
+        b'-' as u16,
+        b' ' as u16,
+        b'C' as u16,
+        b'o' as u16,
+        b'n' as u16,
+        b'f' as u16,
+        b'i' as u16,
+        b'g' as u16,
+        b'u' as u16,
+        b'r' as u16,
+        b'a' as u16,
+        b't' as u16,
+        b'i' as u16,
+        b'o' as u16,
+        b'n' as u16,
         0,
     ];
 
-    #[derive(Debug)]
+    // Palette sombre moderne
+    const BG_CANVAS: Rgba = Rgba(11, 17, 32, 255); // #0B1120
+    const BG_HEADER: Rgba = Rgba(17, 24, 39, 255); // #111827
+    const BG_CARD: Rgba = Rgba(24, 33, 52, 255); // #182134
+    const BG_CARD_ACTIVE: Rgba = Rgba(30, 46, 74, 255); // #1E2E4A
+    const BG_PILL: Rgba = Rgba(30, 41, 59, 255); // #1E293B
+    const BORDER_SUBTLE: Rgba = Rgba(51, 65, 85, 255); // #334155
+    const ACCENT: Rgba = Rgba(56, 189, 248, 255); // #38BDF8
+    const TEXT_PRIMARY: Rgba = Rgba(241, 245, 249, 255); // #F1F5F9
+    const TEXT_MUTED: Rgba = Rgba(148, 163, 184, 255); // #94A3B8
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum HeaderPanel {
+        Settings,
+        Status,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum ContextTarget {
+        Taskbar,
+        Tray,
+        Pills,
+        Start,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum CustomTarget {
+        Wallpaper,
+        Taskbar,
+        Start,
+        Pills,
+        Tray,
+    }
+
+    #[derive(Debug, Clone)]
+    struct ContextMenuState {
+        target: ContextTarget,
+        x: i32,
+        y: i32,
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    struct CustomPanelState {
+        target: CustomTarget,
+        screen_id: Id,
+        desktop_id: Id,
+    }
+
+    #[derive(Debug, Clone)]
+    struct ElementPrefs {
+        taskbar_style: TaskbarStyle,
+        taskbar_length_pct: u32,
+        taskbar_height_px: u32,
+        taskbar_icon_size: u32,
+        tray_show_date: bool,
+        tray_show_time: bool,
+        tray_24h: bool,
+        tray_hidden_zone: bool,
+        pill_weather: bool,
+        pill_media: bool,
+        pill_stats: bool,
+        pill_network: bool,
+        start_compact: bool,
+    }
+
+    impl Default for ElementPrefs {
+        fn default() -> Self {
+            Self {
+                taskbar_style: TaskbarStyle::Dock,
+                taskbar_length_pct: 58,
+                taskbar_height_px: 44,
+                taskbar_icon_size: 22,
+                tray_show_date: true,
+                tray_show_time: true,
+                tray_24h: true,
+                tray_hidden_zone: true,
+                pill_weather: true,
+                pill_media: true,
+                pill_stats: false,
+                pill_network: true,
+                start_compact: true,
+            }
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    struct ScreenInfo {
+        id: Id,
+        name: String,
+        width: u32,
+        height: u32,
+    }
+
+    #[derive(Debug, Clone)]
+    struct PanelDisplay {
+        desktop_id: Id,
+        desktop_name: String,
+        desktop_options: Vec<(Id, String)>,
+        screen_id: Id,
+        screens: Vec<ScreenInfo>,
+        prefs: ElementPrefs,
+        wallpaper_path: Option<String>,
+        custom_panel: Option<CustomPanelState>,
+        header_panel: Option<HeaderPanel>,
+        virtual_desktop_status: String,
+        pinned_note: String,
+    }
+
     struct WindowState {
-        scene: PreviewRenderScene,
+        display: PanelDisplay,
+        wallpaper_path: Option<String>,
         click: Option<(i32, i32)>,
+        right_click: Option<(i32, i32)>,
+        wallpaper_bitmap: Option<HBITMAP>,
+        wallpaper_size: (i32, i32),
+        logo_bitmap: Option<HBITMAP>,
+        logo_size: (i32, i32),
+        font_title: HFONT,
+        font_ui: HFONT,
+        font_small: HFONT,
+    }
+
+    impl Drop for WindowState {
+        fn drop(&mut self) {
+            unsafe {
+                if let Some(bitmap) = self.wallpaper_bitmap.take() {
+                    let _ = DeleteObject(HGDIOBJ(bitmap.0));
+                }
+                if let Some(bitmap) = self.logo_bitmap.take() {
+                    let _ = DeleteObject(HGDIOBJ(bitmap.0));
+                }
+                if !self.font_title.is_invalid() {
+                    let _ = DeleteObject(HGDIOBJ(self.font_title.0));
+                }
+                if !self.font_ui.is_invalid() {
+                    let _ = DeleteObject(HGDIOBJ(self.font_ui.0));
+                }
+                if !self.font_small.is_invalid() {
+                    let _ = DeleteObject(HGDIOBJ(self.font_small.0));
+                }
+            }
+        }
     }
 
     pub struct SettingsPreviewWindow {
@@ -98,11 +257,7 @@ mod windows_renderer {
     }
 
     impl SettingsPreviewWindow {
-        pub fn create(
-            scene: PreviewRenderScene,
-            width: u32,
-            height: u32,
-        ) -> Result<Self, RendererError> {
+        fn create(display: PanelDisplay, width: u32, height: u32) -> Result<Self, RendererError> {
             let window_class = WNDCLASSW {
                 lpfnWndProc: Some(settings_wnd_proc),
                 lpszClassName: PCWSTR(CLASS_NAME.as_ptr()),
@@ -113,10 +268,10 @@ mod windows_renderer {
             }
             let hwnd = unsafe {
                 CreateWindowExW(
-                    WINDOW_EX_STYLE(WS_EX_NOACTIVATE.0 | WS_EX_TOOLWINDOW.0),
+                    WINDOW_EX_STYLE(0),
                     PCWSTR(CLASS_NAME.as_ptr()),
                     PCWSTR(WINDOW_TITLE.as_ptr()),
-                    WS_POPUP,
+                    WS_OVERLAPPEDWINDOW,
                     0,
                     0,
                     width.max(1) as i32,
@@ -128,7 +283,34 @@ mod windows_renderer {
                 )
             }
             .map_err(|error| RendererError::Win32(error.code().0 as u32))?;
-            let state = Box::new(WindowState { scene, click: None });
+
+            let wallpaper_path = display.wallpaper_path.clone();
+            let (wallpaper_bitmap, wallpaper_size) = wallpaper_path
+                .as_deref()
+                .and_then(|path| unsafe { load_wic_bitmap(path) })
+                .map(|(bmp, w, h)| (Some(bmp), (w, h)))
+                .unwrap_or((None, (0, 0)));
+
+            let logo_candidates = ["logo Multishell One.png", "logo.png", "logo.bmp"];
+            let (logo_bitmap, logo_size) = logo_candidates
+                .iter()
+                .find_map(|name| unsafe { load_wic_bitmap(name) })
+                .map(|(bmp, w, h)| (Some(bmp), (w, h)))
+                .unwrap_or((None, (0, 0)));
+
+            let state = Box::new(WindowState {
+                display,
+                wallpaper_path,
+                click: None,
+                right_click: None,
+                wallpaper_bitmap,
+                wallpaper_size,
+                logo_bitmap,
+                logo_size,
+                font_title: unsafe { make_font(18, 600) },
+                font_ui: unsafe { make_font(14, 500) },
+                font_small: unsafe { make_font(12, 400) },
+            });
             unsafe {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
             }
@@ -165,14 +347,29 @@ mod windows_renderer {
             }
         }
 
-        pub fn update_scene(&mut self, scene: PreviewRenderScene) {
+        fn update_display(&mut self, display: PanelDisplay) {
             let state = unsafe { GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) } as *mut WindowState;
             if state.is_null() {
                 return;
             }
             unsafe {
-                (*state).scene = scene;
-                let _ = PostMessageW(Some(self.hwnd), WM_PAINT, WPARAM(0), LPARAM(0));
+                if (*state).wallpaper_path != display.wallpaper_path {
+                    let wallpaper_path = display.wallpaper_path.clone();
+                    let (wallpaper_bitmap, wallpaper_size) = wallpaper_path
+                        .as_deref()
+                        .and_then(|path| load_wic_bitmap(path))
+                        .map(|(bitmap, width, height)| (Some(bitmap), (width, height)))
+                        .unwrap_or((None, (0, 0)));
+                    if let Some(bitmap) = (*state).wallpaper_bitmap.take() {
+                        let _ = DeleteObject(HGDIOBJ(bitmap.0));
+                    }
+                    (*state).wallpaper_bitmap = wallpaper_bitmap;
+                    (*state).wallpaper_size = wallpaper_size;
+                    (*state).wallpaper_path = wallpaper_path;
+                }
+                (*state).display = display;
+                let _ = InvalidateRect(Some(self.hwnd), None, false);
+                let _ = UpdateWindow(self.hwnd);
             }
         }
 
@@ -183,6 +380,25 @@ mod windows_renderer {
             }
             unsafe { (*state).click.take() }
         }
+
+        pub fn take_right_click(&mut self) -> Option<(i32, i32)> {
+            let state = unsafe { GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) } as *mut WindowState;
+            if state.is_null() {
+                return None;
+            }
+            unsafe { (*state).right_click.take() }
+        }
+
+        pub fn client_size(&self) -> (u32, u32) {
+            let mut client = RECT::default();
+            unsafe {
+                let _ = GetClientRect(self.hwnd, &mut client);
+            }
+            (
+                (client.right - client.left).max(1) as u32,
+                (client.bottom - client.top).max(1) as u32,
+            )
+        }
     }
 
     impl Drop for SettingsPreviewWindow {
@@ -190,7 +406,7 @@ mod windows_renderer {
             let state = unsafe { GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) } as *mut WindowState;
             if !state.is_null() {
                 unsafe {
-                    SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
+                    SetWindowLongPtrW(hwnd_or_self(self.hwnd), GWLP_USERDATA, 0);
                     drop(Box::from_raw(state));
                 }
             }
@@ -200,30 +416,279 @@ mod windows_renderer {
         }
     }
 
+    fn hwnd_or_self(hwnd: HWND) -> HWND {
+        hwnd
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    struct PanelLayout {
+        header: Rect,
+        logo_slot: Rect,
+        btn_settings: Rect,
+        btn_status: Rect,
+        preview_area: Rect,
+    }
+
+    impl PanelLayout {
+        fn new(width: u32, height: u32) -> Self {
+            let width = width.max(820);
+            let height = height.max(520);
+            let header = Rect {
+                x: 0,
+                y: 0,
+                width,
+                height: 54,
+            };
+            let logo_slot = Rect {
+                x: 18,
+                y: 11,
+                width: 32,
+                height: 32,
+            };
+            let btn_status = Rect {
+                x: width as i32 - 108,
+                y: 11,
+                width: 90,
+                height: 32,
+            };
+            let btn_settings = Rect {
+                x: btn_status.x - 108,
+                y: 11,
+                width: 98,
+                height: 32,
+            };
+            let preview_area = Rect {
+                x: 22,
+                y: 104,
+                width: width.saturating_sub(44).max(320),
+                height: height.saturating_sub(124).max(220),
+            };
+            Self {
+                header,
+                logo_slot,
+                btn_settings,
+                btn_status,
+                preview_area,
+            }
+        }
+
+        fn desktop_card(self, index: usize, count: usize) -> Rect {
+            let available = self.header.width.saturating_sub(44) as i32;
+            let gap = 12i32;
+            let max_card_w = 210i32;
+            let computed = if count > 0 {
+                ((available - gap * (count as i32 - 1)) / count as i32).clamp(110, max_card_w)
+            } else {
+                max_card_w
+            };
+            Rect {
+                x: 22 + index as i32 * (computed + gap),
+                y: 62,
+                width: computed as u32,
+                height: 48,
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    struct MonitorPreviewRects {
+        monitor: Rect,
+        start: Rect,
+        taskbar: Rect,
+        pills: Rect,
+        tray: Rect,
+    }
+
+    fn compute_side_by_side_monitors(
+        area: Rect,
+        screens: &[ScreenInfo],
+        prefs: &ElementPrefs,
+    ) -> Vec<(Id, MonitorPreviewRects)> {
+        if screens.is_empty() {
+            return Vec::new();
+        }
+        let count = screens.len();
+        let gap = 24i32;
+        let label_h = 26i32;
+        let avail_h = area.height.saturating_sub(label_h as u32 + 8).max(120) as f32;
+        let avail_w = area
+            .width
+            .saturating_sub((gap * (count as i32 - 1).max(0)) as u32)
+            .max(200) as f32;
+        let per_w = avail_w / count as f32;
+
+        let mut raw_sizes: Vec<(u32, u32)> = Vec::with_capacity(count);
+        for screen in screens {
+            let aspect = (screen.width.max(1) as f32) / (screen.height.max(1) as f32);
+            let (mut w, mut h) = if per_w / avail_h > aspect {
+                (avail_h * aspect, avail_h)
+            } else {
+                (per_w, per_w / aspect)
+            };
+            w = w.max(220.0);
+            h = h.max(124.0);
+            raw_sizes.push((w as u32, h as u32));
+        }
+
+        let total_w: i32 =
+            raw_sizes.iter().map(|(w, _)| *w as i32).sum::<i32>() + gap * (count as i32 - 1).max(0);
+        let mut cursor_x = area.x + (area.width as i32 - total_w) / 2;
+
+        screens
+            .iter()
+            .zip(raw_sizes)
+            .map(|(screen, (mon_w, mon_h))| {
+                let mon_y = area.y + label_h + 8;
+                let monitor = Rect {
+                    x: cursor_x,
+                    y: mon_y,
+                    width: mon_w,
+                    height: mon_h,
+                };
+                cursor_x += mon_w as i32 + gap;
+
+                let bar_h = prefs
+                    .taskbar_height_px
+                    .clamp(24, 56)
+                    .min((mon_h / 5).max(20));
+                let bar_y = monitor.y + monitor.height as i32 - bar_h as i32 - 8;
+                let margin = 10i32;
+
+                let start_w = if prefs.start_compact {
+                    bar_h.max(28)
+                } else {
+                    (bar_h + 36).min(mon_w / 5)
+                };
+                let start = Rect {
+                    x: monitor.x + margin,
+                    y: bar_y,
+                    width: start_w,
+                    height: bar_h,
+                };
+
+                let tray_w = 106u32.min(mon_w / 4).max(48);
+                let tray = Rect {
+                    x: monitor.x + monitor.width as i32 - margin - tray_w as i32,
+                    y: bar_y,
+                    width: tray_w,
+                    height: bar_h,
+                };
+
+                let pills_w = 106u32.min(mon_w / 4).max(48);
+                let pills = Rect {
+                    x: tray.x - 8 - pills_w as i32,
+                    y: bar_y,
+                    width: pills_w,
+                    height: bar_h,
+                };
+
+                let min_tb_x = start.x + start.width as i32 + 8;
+                let max_tb_x = pills.x - 8;
+                let max_tb_w = (max_tb_x - min_tb_x).max(60) as u32;
+                let desired_tb_w = (monitor.width * prefs.taskbar_length_pct) / 100;
+                let tb_w = desired_tb_w.clamp(80.min(max_tb_w), max_tb_w);
+                let tb_x = (monitor.x + (monitor.width as i32 - tb_w as i32) / 2)
+                    .max(min_tb_x)
+                    .min(max_tb_x - tb_w as i32);
+                let taskbar = Rect {
+                    x: tb_x,
+                    y: bar_y,
+                    width: tb_w,
+                    height: bar_h,
+                };
+
+                (
+                    screen.id,
+                    MonitorPreviewRects {
+                        monitor,
+                        start,
+                        taskbar,
+                        pills,
+                        tray,
+                    },
+                )
+            })
+            .collect()
+    }
+
     pub struct SettingsPreviewController {
         profile: Profile,
-        preview: VirtualDesktopPreview,
-        model: PreviewModel,
+        snapshot: Snapshot,
         window: SettingsPreviewWindow,
+        selected_desktop_id: Id,
+        selected_screen_id: Id,
+        prefs: ElementPrefs,
+        prefs_by_desktop: BTreeMap<Id, ElementPrefs>,
+        wallpaper_by_surface: BTreeMap<(Id, Id), String>,
+        system_wallpaper_path: Option<String>,
+        custom_panel: Option<CustomPanelState>,
+        header_panel: Option<HeaderPanel>,
+        last_client_size: (u32, u32),
         pending_navigation: Option<SettingsNavigation>,
+        pending_apply_wallpaper: Option<String>,
     }
 
     impl SettingsPreviewController {
         pub fn create(
             profile: Profile,
-            preview: VirtualDesktopPreview,
+            snapshot: Snapshot,
+            desktop_id: Id,
             width: u32,
             height: u32,
         ) -> Result<Self, RendererError> {
-            let model = PreviewModel::default();
-            let scene = model.render_scene(&profile, &preview);
-            Ok(Self {
+            let selected_screen_id = profile
+                .screens
+                .iter()
+                .find(|screen| screen.primary)
+                .or_else(|| profile.screens.first())
+                .map(|screen| screen.id)
+                .ok_or(RendererError::PreviewUnavailable)?;
+            let system_wallpaper_path = read_system_wallpaper_path();
+            let prefs_by_desktop = profile
+                .desktops
+                .iter()
+                .map(|desktop| {
+                    (
+                        desktop.id,
+                        preferences_for_surface(&profile, desktop.id, selected_screen_id),
+                    )
+                })
+                .collect::<BTreeMap<_, _>>();
+            let prefs = prefs_by_desktop
+                .get(&desktop_id)
+                .cloned()
+                .unwrap_or_default();
+            let initial_display = build_display(
+                &profile,
+                &snapshot,
+                desktop_id,
+                selected_screen_id,
+                &prefs,
+                &BTreeMap::new(),
+                None,
+                None,
+                system_wallpaper_path.as_deref(),
+            );
+            let window = SettingsPreviewWindow::create(initial_display, width, height)?;
+            let last_client_size = window.client_size();
+            let mut controller = Self {
                 profile,
-                preview,
-                model,
-                window: SettingsPreviewWindow::create(scene, width, height)?,
+                snapshot,
+                window,
+                selected_desktop_id: desktop_id,
+                selected_screen_id,
+                prefs,
+                prefs_by_desktop,
+                wallpaper_by_surface: BTreeMap::new(),
+                system_wallpaper_path,
+                custom_panel: None,
+                header_panel: None,
+                last_client_size,
                 pending_navigation: None,
-            })
+                pending_apply_wallpaper: None,
+            };
+            controller.refresh_display();
+            Ok(controller)
         }
 
         pub fn window(&self) -> &SettingsPreviewWindow {
@@ -234,37 +699,473 @@ mod windows_renderer {
             self.window.show();
         }
 
-        pub fn pump_messages(&mut self) -> bool {
+        pub fn pump_messages(&mut self) -> Result<bool, RendererError> {
             let mut message = MSG::default();
             loop {
-                let has_message =
-                    unsafe { PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() };
+                let has_message = unsafe {
+                    PeekMessageW(&mut message, Some(self.window.hwnd()), 0, 0, PM_REMOVE).as_bool()
+                };
                 if !has_message {
                     break;
-                }
-                if message.message == windows::Win32::UI::WindowsAndMessaging::WM_QUIT {
-                    return false;
                 }
                 unsafe {
                     let _ = windows::Win32::UI::WindowsAndMessaging::TranslateMessage(&message);
                     let _ = DispatchMessageW(&message);
                 }
             }
+
+            let mut changed = false;
             if let Some((x, y)) = self.window.take_click() {
-                if let Some(navigation) =
-                    self.model
-                        .activate_visual(&self.profile, &self.preview, x, y)
-                {
-                    self.window
-                        .update_scene(self.model.render_scene(&self.profile, &self.preview));
-                    self.pending_navigation = Some(navigation);
-                }
+                changed |= self.handle_click(x, y);
             }
-            true
+            if let Some((x, y)) = self.window.take_right_click() {
+                changed |= self.handle_right_click(x, y);
+            }
+            let client_size = self.window.client_size();
+            if changed || client_size != self.last_client_size {
+                self.last_client_size = client_size;
+                self.refresh_display();
+            }
+            Ok(true)
         }
 
         pub fn take_navigation(&mut self) -> Option<SettingsNavigation> {
             self.pending_navigation.take()
+        }
+
+        pub fn take_apply_wallpaper(&mut self) -> Option<String> {
+            self.pending_apply_wallpaper.take()
+        }
+
+        fn screen_infos(&self) -> Vec<ScreenInfo> {
+            screen_infos_from_slice(&self.profile.screens)
+        }
+
+        fn handle_right_click(&mut self, x: i32, y: i32) -> bool {
+            let client_size = self.window.client_size();
+            let layout = PanelLayout::new(client_size.0, client_size.1);
+            let screens = self.screen_infos();
+            let monitors =
+                compute_side_by_side_monitors(layout.preview_area, &screens, &self.prefs);
+
+            let Some((screen_id, rects)) = monitors
+                .into_iter()
+                .find(|(_, rects)| rects.monitor.contains(x, y))
+            else {
+                return self.custom_panel.take().is_some();
+            };
+
+            self.selected_screen_id = screen_id;
+            self.header_panel = None;
+
+            let target = if rects.start.contains(x, y) {
+                Some(CustomTarget::Start)
+            } else if rects.pills.contains(x, y) {
+                Some(CustomTarget::Pills)
+            } else if rects.tray.contains(x, y) {
+                Some(CustomTarget::Tray)
+            } else if rects.taskbar.contains(x, y) {
+                Some(CustomTarget::Taskbar)
+            } else {
+                None
+            };
+
+            if let Some(target) = target {
+                self.custom_panel = Some(CustomPanelState {
+                    target,
+                    screen_id,
+                    desktop_id: self.selected_desktop_id,
+                });
+                true
+            } else {
+                // Clic droit sur fond d'écran : affiche panneau fond d'écran (sans ouvrir le picker)
+                self.custom_panel = Some(CustomPanelState {
+                    target: CustomTarget::Wallpaper,
+                    screen_id,
+                    desktop_id: self.selected_desktop_id,
+                });
+                true
+            }
+        }
+
+        fn handle_custom_panel_click(&mut self, x: i32, y: i32, client_w: u32, client_h: u32) -> Option<bool> {
+            let panel = self.custom_panel?;
+            let rect = custom_panel_rect(client_w, client_h, &panel);
+            if !rect.contains(x, y) {
+                // click outside panel: don't consume here (let other handlers decide)
+                return None;
+            }
+
+            let row = ((y - rect.y - 34) / 28).max(0) as usize;
+            let right_half = x > rect.x + rect.width as i32 / 2;
+
+            // Make sure we're editing the panel's target surface
+            self.selected_desktop_id = panel.desktop_id;
+            self.selected_screen_id = panel.screen_id;
+            self.prefs = self
+                .prefs_by_desktop
+                .get(&panel.desktop_id)
+                .cloned()
+                .unwrap_or_else(|| preferences_for_surface(&self.profile, panel.desktop_id, panel.screen_id));
+
+            match panel.target {
+                CustomTarget::Taskbar => match row {
+                    0 => {
+                        let styles = [
+                            TaskbarStyle::Dock,
+                            TaskbarStyle::Pill,
+                            TaskbarStyle::NotchedPill,
+                            TaskbarStyle::FullWidth,
+                            TaskbarStyle::Classic,
+                        ];
+                        let pos = styles.iter().position(|s| *s == self.prefs.taskbar_style).unwrap_or(0);
+                        self.prefs.taskbar_style = styles[(pos + 1) % styles.len()].clone();
+                    }
+                    1 => {
+                        self.prefs.taskbar_length_pct = if right_half {
+                            (self.prefs.taskbar_length_pct + 5).min(100)
+                        } else {
+                            self.prefs.taskbar_length_pct.saturating_sub(5).max(35)
+                        };
+                    }
+                    2 => {
+                        self.prefs.taskbar_height_px = if right_half {
+                            (self.prefs.taskbar_height_px + 4).min(64)
+                        } else {
+                            self.prefs.taskbar_height_px.saturating_sub(4).max(28)
+                        };
+                    }
+                    3 => {
+                        self.prefs.taskbar_icon_size = if right_half {
+                            (self.prefs.taskbar_icon_size + 2).min(34)
+                        } else {
+                            self.prefs.taskbar_icon_size.saturating_sub(2).max(14)
+                        };
+                    }
+                    _ => { self.custom_panel = None; }
+                },
+                CustomTarget::Tray => match row {
+                    0 => self.prefs.tray_show_date = !self.prefs.tray_show_date,
+                    1 => self.prefs.tray_show_time = !self.prefs.tray_show_time,
+                    2 => self.prefs.tray_24h = !self.prefs.tray_24h,
+                    3 => self.prefs.tray_hidden_zone = !self.prefs.tray_hidden_zone,
+                    _ => { self.custom_panel = None; }
+                },
+                CustomTarget::Pills => match row {
+                    0 => self.prefs.pill_weather = !self.prefs.pill_weather,
+                    1 => self.prefs.pill_media = !self.prefs.pill_media,
+                    2 => self.prefs.pill_stats = !self.prefs.pill_stats,
+                    3 => self.prefs.pill_network = !self.prefs.pill_network,
+                    _ => { self.custom_panel = None; }
+                },
+                CustomTarget::Start => match row {
+                    0 => self.prefs.start_compact = !self.prefs.start_compact,
+                    _ => { self.custom_panel = None; }
+                },
+                CustomTarget::Wallpaper => match row {
+                    0 => {
+                        if let Some(path) = pick_wallpaper_file() {
+                            self.wallpaper_by_surface.insert((panel.desktop_id, panel.screen_id), path);
+                        }
+                    }
+                    1 => {
+                        let path = self
+                            .wallpaper_by_surface
+                            .get(&(panel.desktop_id, panel.screen_id))
+                            .cloned()
+                            .or_else(|| {
+                                wallpaper_path_for_surface(
+                                    &self.profile,
+                                    panel.desktop_id,
+                                    panel.screen_id,
+                                    self.system_wallpaper_path.as_deref(),
+                                )
+                            });
+                        if let Some(path) = path {
+                            self.pending_apply_wallpaper = Some(path);
+                        }
+                    }
+                    2 => { /* ligne info */ }
+                    _ => { self.custom_panel = None; }
+                },
+            }
+            Some(true)
+        }
+
+        fn handle_click(&mut self, x: i32, y: i32) -> bool {
+            let client_size = self.window.client_size();
+            let layout = PanelLayout::new(client_size.0, client_size.1);
+
+            if let Some(handled) = self.handle_custom_panel_click(x, y, client_size.0, client_size.1) {
+                return handled;
+            }
+
+            // Boutons du header
+            if layout.btn_settings.contains(x, y) {
+                self.header_panel = if self.header_panel == Some(HeaderPanel::Settings) {
+                    None
+                } else {
+                    Some(HeaderPanel::Settings)
+                };
+                self.custom_panel = None;
+                return true;
+            }
+            if layout.btn_status.contains(x, y) {
+                self.header_panel = if self.header_panel == Some(HeaderPanel::Status) {
+                    None
+                } else {
+                    Some(HeaderPanel::Status)
+                };
+                self.custom_panel = None;
+                return true;
+            }
+
+            // Cartes bureaux virtuels
+            let desktop_ids: Vec<_> = self
+                .profile
+                .desktops
+                .iter()
+                .map(|desktop| desktop.id)
+                .collect();
+            if let Some(desktop_id) = desktop_card_at(&layout, &desktop_ids, x, y) {
+                self.prefs_by_desktop
+                    .insert(self.selected_desktop_id, self.prefs.clone());
+                self.selected_desktop_id = desktop_id;
+                self.prefs = self
+                    .prefs_by_desktop
+                    .get(&desktop_id)
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        preferences_for_surface(&self.profile, desktop_id, self.selected_screen_id)
+                    });
+                self.custom_panel = None;
+                self.header_panel = None;
+                return true;
+            }
+
+            // Clic gauche sur un moniteur dans l'aperçu côte à côte
+            let screens = self.screen_infos();
+            let monitors =
+                compute_side_by_side_monitors(layout.preview_area, &screens, &self.prefs);
+            if let Some((screen_id, rects)) = monitors
+                .into_iter()
+                .find(|(_, rects)| rects.monitor.contains(x, y))
+            {
+                self.selected_screen_id = screen_id;
+                self.header_panel = None;
+
+                let on_element = rects.start.contains(x, y)
+                    || rects.taskbar.contains(x, y)
+                    || rects.pills.contains(x, y)
+                    || rects.tray.contains(x, y);
+
+                if !on_element {
+                    // Fond d'écran : ouvrir le sélecteur + afficher panneau wallpaper
+                    self.custom_panel = Some(CustomPanelState {
+                        target: CustomTarget::Wallpaper,
+                        screen_id,
+                        desktop_id: self.selected_desktop_id,
+                    });
+                    if let Some(path) = pick_wallpaper_file() {
+                        self.wallpaper_by_surface
+                            .insert((self.selected_desktop_id, screen_id), path);
+                    }
+                } else {
+                    // Clic gauche sur élément : sélectionne l'écran, ferme panneau flottant
+                    self.custom_panel = None;
+                }
+                return true;
+            }
+
+            if self.header_panel.take().is_some() {
+                return true;
+            }
+            if self.custom_panel.take().is_some() {
+                return true;
+            }
+            false
+        }
+
+        fn refresh_display(&mut self) {
+            self.prefs_by_desktop
+                .insert(self.selected_desktop_id, self.prefs.clone());
+            let display = build_display(
+                &self.profile,
+                &self.snapshot,
+                self.selected_desktop_id,
+                self.selected_screen_id,
+                &self.prefs,
+                &self.wallpaper_by_surface,
+                self.custom_panel,
+                self.header_panel,
+                self.system_wallpaper_path.as_deref(),
+            );
+            self.window.update_display(display);
+        }
+    }
+
+    fn screen_infos_from_slice(screens: &[Screen]) -> Vec<ScreenInfo> {
+        screens
+            .iter()
+            .map(|s| ScreenInfo {
+                id: s.id,
+                name: s.name.clone(),
+                width: s.bounds.width,
+                height: s.bounds.height,
+            })
+            .collect()
+    }
+
+    fn pick_wallpaper_file() -> Option<String> {
+        #[cfg(windows)]
+        use std::os::windows::process::CommandExt;
+        let mut cmd = std::process::Command::new("powershell");
+        cmd.args([
+                "-NoProfile",
+                "-STA",
+                "-Command",
+                "[void][System.Reflection.Assembly]::LoadWithPartialName('System.windows.forms'); $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Filter = 'Images|*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.webp|Tous les fichiers|*.*'; $d.Title = 'Choisir un fond d''ecran'; if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Out.Write($d.FileName) }",
+            ]);
+        #[cfg(windows)]
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+        let output = cmd.output().ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if path.is_empty() { None } else { Some(path) }
+    }
+
+    fn build_display(
+        profile: &Profile,
+        snapshot: &Snapshot,
+        desktop_id: Id,
+        screen_id: Id,
+        prefs: &ElementPrefs,
+        wallpaper_by_surface: &BTreeMap<(Id, Id), String>,
+        custom_panel: Option<CustomPanelState>,
+        header_panel: Option<HeaderPanel>,
+        system_wallpaper_path: Option<&str>,
+    ) -> PanelDisplay {
+        let desktop_name = profile
+            .desktops
+            .iter()
+            .find(|desktop| desktop.id == desktop_id)
+            .map(|desktop| desktop.name.clone())
+            .unwrap_or_else(|| "Bureau".into());
+        let vd_status = format!(
+            "Aperçu : {} · {} bureau(x) virtuel(s) détecté(s)",
+            desktop_name,
+            snapshot.virtual_desktops.desktops.len()
+        );
+        let pinned_note = format!("{} écran(s) actif(s)", profile.screens.len());
+        let wallpaper_path = wallpaper_by_surface
+            .get(&(desktop_id, screen_id))
+            .cloned()
+            .or_else(|| wallpaper_path_for_surface(profile, desktop_id, screen_id, system_wallpaper_path));
+        PanelDisplay {
+            desktop_id,
+            desktop_name,
+            desktop_options: profile
+                .desktops
+                .iter()
+                .map(|desktop| (desktop.id, desktop.name.clone()))
+                .collect(),
+            screen_id,
+            screens: screen_infos_from_slice(&profile.screens),
+            prefs: prefs.clone(),
+            wallpaper_path,
+            custom_panel,
+            header_panel,
+            virtual_desktop_status: vd_status,
+            pinned_note,
+        }
+    }
+
+    fn preferences_for_surface(profile: &Profile, desktop_id: Id, screen_id: Id) -> ElementPrefs {
+        let mut prefs = ElementPrefs::default();
+        for element in profile.elements_for_surface(desktop_id, screen_id) {
+            if !element.enabled {
+                continue;
+            }
+            if let ElementKind::Taskbar { style } = element.kind {
+                prefs.taskbar_style = style;
+            }
+        }
+        prefs
+    }
+
+    fn wallpaper_path_for_surface(
+        profile: &Profile,
+        desktop_id: Id,
+        screen_id: Id,
+        fallback_path: Option<&str>,
+    ) -> Option<String> {
+        profile
+            .elements_for_surface(desktop_id, screen_id)
+            .into_iter()
+            .find(|element| element.enabled && matches!(&element.kind, ElementKind::Wallpaper))
+            .and_then(|element| {
+                element
+                    .properties
+                    .get("wallpaper_path")
+                    .or_else(|| element.properties.get("path"))
+                    .filter(|path| !path.trim().is_empty())
+                    .cloned()
+            })
+            .or_else(|| fallback_path.map(str::to_owned))
+    }
+
+    fn desktop_card_at(layout: &PanelLayout, desktop_ids: &[Id], x: i32, y: i32) -> Option<Id> {
+        let count = desktop_ids.len();
+        desktop_ids
+            .iter()
+            .enumerate()
+            .find(|(index, _)| layout.desktop_card(*index, count).contains(x, y))
+            .map(|(_, desktop_id)| *desktop_id)
+    }
+
+    fn read_system_wallpaper_path() -> Option<String> {
+        let mut buffer = [0u16; 260];
+        let ok = unsafe {
+            SystemParametersInfoW(
+                SPI_GETDESKWALLPAPER,
+                buffer.len() as u32,
+                Some(buffer.as_mut_ptr().cast()),
+                Default::default(),
+            )
+        };
+        if ok.is_err() {
+            return None;
+        }
+        let len = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
+        let path = String::from_utf16_lossy(&buffer[..len]);
+        if path.trim().is_empty() {
+            None
+        } else {
+            Some(path)
+        }
+    }
+
+    unsafe fn make_font(height: i32, weight: i32) -> HFONT {
+        let face: Vec<u16> = "Segoe UI\0".encode_utf16().collect();
+        unsafe {
+            CreateFontW(
+                -height,
+                0,
+                0,
+                0,
+                weight,
+                0,
+                0,
+                0,
+                windows::Win32::Graphics::Gdi::FONT_CHARSET(0),
+                windows::Win32::Graphics::Gdi::FONT_OUTPUT_PRECISION(0),
+                windows::Win32::Graphics::Gdi::FONT_CLIP_PRECISION(0),
+                windows::Win32::Graphics::Gdi::FONT_QUALITY(5), // CLEARTYPE_QUALITY
+                0,
+                PCWSTR(face.as_ptr()),
+            )
         }
     }
 
@@ -275,26 +1176,44 @@ mod windows_renderer {
         lparam: LPARAM,
     ) -> LRESULT {
         match message {
+            WM_CLOSE => {
+                unsafe {
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                }
+                LRESULT(0)
+            }
             WM_PAINT => {
                 let mut paint = PAINTSTRUCT::default();
                 let hdc = unsafe { BeginPaint(hwnd, &mut paint) };
                 let state = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const WindowState;
                 if !state.is_null() {
-                    unsafe { paint_scene(hdc, &(*state).scene) };
+                    let mut client = RECT::default();
+                    unsafe {
+                        let _ = GetClientRect(hwnd, &mut client);
+                        paint_panel(hdc, &*state, client);
+                    }
                 }
                 unsafe {
                     let _ = EndPaint(hwnd, &paint);
                 }
                 LRESULT(0)
             }
+            WM_RBUTTONDOWN => {
+                let state = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowState;
+                if !state.is_null() {
+                    let point = lparam_to_client_point(hwnd, lparam);
+                    unsafe {
+                        (*state).right_click = Some((point.x, point.y));
+                    }
+                }
+                LRESULT(0)
+            }
             WM_LBUTTONDOWN => {
                 let state = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowState;
                 if !state.is_null() {
-                    let packed = lparam.0 as u32;
-                    let x = i16::from_ne_bytes((packed as u16).to_ne_bytes()) as i32;
-                    let y = i16::from_ne_bytes(((packed >> 16) as u16).to_ne_bytes()) as i32;
+                    let point = lparam_to_client_point(hwnd, lparam);
                     unsafe {
-                        (*state).click = Some((x, y));
+                        (*state).click = Some((point.x, point.y));
                     }
                 }
                 LRESULT(0)
@@ -313,66 +1232,574 @@ mod windows_renderer {
         }
     }
 
-    unsafe fn paint_scene(hdc: HDC, scene: &PreviewRenderScene) {
-        for command in &scene.commands {
-            match command {
-                PreviewDrawCommand::Wallpaper {
-                    bounds,
-                    source,
-                    fallback,
-                    ..
-                } => {
-                    let painted = source
-                        .as_deref()
-                        .is_some_and(|path| unsafe { paint_bitmap(hdc, *bounds, path) });
-                    if !painted {
-                        unsafe { fill(hdc, *bounds, *fallback) };
-                    }
-                }
-                PreviewDrawCommand::Taskbar { bounds, style, .. } => {
-                    let color = match style {
-                        TaskbarStyle::FullWidth => Rgba(20, 24, 32, 245),
-                        TaskbarStyle::Classic => Rgba(30, 35, 45, 245),
-                        TaskbarStyle::Dock => Rgba(32, 42, 60, 245),
-                        TaskbarStyle::Pill => Rgba(38, 32, 62, 245),
-                        TaskbarStyle::NotchedPill => Rgba(47, 35, 62, 245),
-                    };
-                    unsafe {
-                        rounded_fill(
-                            hdc,
-                            *bounds,
-                            color,
-                            if matches!(style, TaskbarStyle::FullWidth | TaskbarStyle::Classic) {
-                                0
-                            } else {
-                                22
-                            },
-                        )
-                    };
-                }
-                PreviewDrawCommand::SurfaceZone {
-                    kind,
-                    bounds,
-                    fill: color,
-                    ..
-                } => {
-                    unsafe {
-                        rounded_fill(
-                            hdc,
-                            *bounds,
-                            *color,
-                            if matches!(kind, PreviewVisualKind::Widgets) {
-                                10
-                            } else {
-                                8
-                            },
-                        )
-                    };
-                }
-                PreviewDrawCommand::SelectionHalo { bounds, .. } => {
-                    unsafe { frame(hdc, *bounds, Rgba(112, 196, 255, 255)) };
-                }
+    fn lparam_to_client_point(_hwnd: HWND, lparam: LPARAM) -> POINT {
+        let packed = lparam.0 as u32;
+        let point = POINT {
+            x: i16::from_ne_bytes((packed as u16).to_ne_bytes()) as i32,
+            y: i16::from_ne_bytes(((packed >> 16) as u16).to_ne_bytes()) as i32,
+        };
+        point
+    }
+
+    unsafe fn paint_panel(hdc: HDC, state: &WindowState, client: RECT) {
+        let display = &state.display;
+        let width = (client.right - client.left).max(1) as u32;
+        let height = (client.bottom - client.top).max(1) as u32;
+        let layout = PanelLayout::new(width, height);
+
+        unsafe {
+            let _ = SetBkMode(hdc, TRANSPARENT);
+            let old_font = SelectObject(hdc, HGDIOBJ(state.font_ui.0));
+
+            // Fond général sombre
+            fill(
+                hdc,
+                Rect {
+                    x: 0,
+                    y: 0,
+                    width,
+                    height,
+                },
+                BG_CANVAS,
+            );
+
+            // Header compact
+            fill(hdc, layout.header, BG_HEADER);
+            fill(
+                hdc,
+                Rect {
+                    x: 0,
+                    y: layout.header.height as i32 - 1,
+                    width,
+                    height: 1,
+                },
+                BORDER_SUBTLE,
+            );
+
+            // Emplacement logo (à gauche)
+            if let Some(bmp) = state.logo_bitmap {
+                paint_cached_bitmap(hdc, layout.logo_slot, bmp, state.logo_size);
+            } else {
+                rounded_fill_border(hdc, layout.logo_slot, BG_CARD_ACTIVE, ACCENT, 8);
+                let _ = SelectObject(hdc, HGDIOBJ(state.font_title.0));
+                draw_text(
+                    hdc,
+                    layout.logo_slot.x + 8,
+                    layout.logo_slot.y + 4,
+                    "M",
+                    ACCENT,
+                );
             }
+            let _ = SelectObject(hdc, HGDIOBJ(state.font_title.0));
+            draw_text(
+                hdc,
+                layout.logo_slot.x + 44,
+                15,
+                "MultiShell-One",
+                TEXT_PRIMARY,
+            );
+
+            // Boutons Header (à droite)
+            let _ = SelectObject(hdc, HGDIOBJ(state.font_ui.0));
+            let draw_header_btn = |rect: Rect, label: &str, active: bool| {
+                rounded_fill_border(
+                    hdc,
+                    rect,
+                    if active { BG_CARD_ACTIVE } else { BG_PILL },
+                    if active { ACCENT } else { BORDER_SUBTLE },
+                    8,
+                );
+                draw_text(
+                    hdc,
+                    rect.x + 18,
+                    rect.y + 7,
+                    label,
+                    if active { ACCENT } else { TEXT_PRIMARY },
+                );
+            };
+            draw_header_btn(
+                layout.btn_settings,
+                "Réglages",
+                display.header_panel == Some(HeaderPanel::Settings),
+            );
+            draw_header_btn(
+                layout.btn_status,
+                "Statut",
+                display.header_panel == Some(HeaderPanel::Status),
+            );
+
+            // Bandeau horizontal des bureaux virtuels (cards alignées)
+            let count = display.desktop_options.len();
+            for (index, (desktop_id, label)) in display.desktop_options.iter().enumerate() {
+                let card = layout.desktop_card(index, count);
+                let selected = *desktop_id == display.desktop_id;
+                rounded_fill_border(
+                    hdc,
+                    card,
+                    if selected { BG_CARD_ACTIVE } else { BG_CARD },
+                    if selected { ACCENT } else { BORDER_SUBTLE },
+                    10,
+                );
+                let thumb = Rect {
+                    x: card.x + 10,
+                    y: card.y + 10,
+                    width: 56,
+                    height: 36,
+                };
+                if let Some(bmp) = state.wallpaper_bitmap {
+                    paint_cached_bitmap(hdc, thumb, bmp, state.wallpaper_size);
+                } else {
+                    rounded_fill(hdc, thumb, Rgba(30, 58, 138, 255), 5);
+                }
+                frame(hdc, thumb, if selected { ACCENT } else { BORDER_SUBTLE });
+
+                let _ = SelectObject(hdc, HGDIOBJ(state.font_ui.0));
+                draw_text(
+                    hdc,
+                    card.x + 76,
+                    card.y + 11,
+                    &truncate_label(label, 14),
+                    if selected { TEXT_PRIMARY } else { TEXT_MUTED },
+                );
+                let _ = SelectObject(hdc, HGDIOBJ(state.font_small.0));
+                draw_text(
+                    hdc,
+                    card.x + 76,
+                    card.y + 31,
+                    if selected { "Aperçu" } else { "Bureau" },
+                    if selected { ACCENT } else { TEXT_MUTED },
+                );
+            }
+
+            // Zone d'aperçu multi-écrans côte à côte
+            let monitors = compute_side_by_side_monitors(
+                layout.preview_area,
+                &display.screens,
+                &display.prefs,
+            );
+            for (screen_id, rects) in &monitors {
+                let screen = display.screens.iter().find(|s| s.id == *screen_id);
+                let selected = *screen_id == display.screen_id;
+                let mon = rects.monitor;
+
+                // Badge label au-dessus du moniteur
+                let _ = SelectObject(hdc, HGDIOBJ(state.font_small.0));
+                let badge_text = match screen {
+                    Some(s) => format!(
+                        "{} · {} · {}×{}",
+                        truncate_label(&display.desktop_name, 14),
+                        s.name,
+                        s.width,
+                        s.height
+                    ),
+                    None => "Écran".into(),
+                };
+                draw_text(
+                    hdc,
+                    mon.x + 2,
+                    mon.y - 20,
+                    &badge_text,
+                    if selected { ACCENT } else { TEXT_MUTED },
+                );
+
+                // Fond d'écran réel (cache WIC)
+                if let Some(bmp) = state.wallpaper_bitmap {
+                    paint_cached_bitmap(hdc, mon, bmp, state.wallpaper_size);
+                } else {
+                    fill(hdc, mon, Rgba(24, 34, 52, 255));
+                }
+
+                // Contour du moniteur
+                frame(hdc, mon, if selected { ACCENT } else { BORDER_SUBTLE });
+                if selected {
+                    frame(
+                        hdc,
+                        Rect {
+                            x: mon.x - 1,
+                            y: mon.y - 1,
+                            width: mon.width + 2,
+                            height: mon.height + 2,
+                        },
+                        ACCENT,
+                    );
+                }
+
+                paint_monitor_zones(hdc, state, rects);
+            }
+
+            // Petit panneau flottant header (à définir)
+            if let Some(panel) = display.header_panel {
+                let panel_rect = Rect {
+                    x: width as i32 - 300,
+                    y: 62,
+                    width: 282,
+                    height: 112,
+                };
+                rounded_fill_border(hdc, panel_rect, BG_HEADER, ACCENT, 10);
+                let _ = SelectObject(hdc, HGDIOBJ(state.font_ui.0));
+                let title = match panel {
+                    HeaderPanel::Settings => "Réglages généraux",
+                    HeaderPanel::Status => "Statut du système",
+                };
+                draw_text(hdc, panel_rect.x + 14, panel_rect.y + 14, title, ACCENT);
+                let _ = SelectObject(hdc, HGDIOBJ(state.font_small.0));
+                let (line1, line2) = match panel {
+                    HeaderPanel::Settings => (
+                        "Contenu à définir.",
+                        "Clic droit sur un élément de l'aperçu.",
+                    ),
+                    HeaderPanel::Status => (
+                        display.virtual_desktop_status.as_str(),
+                        display.pinned_note.as_str(),
+                    ),
+                };
+                draw_text(
+                    hdc,
+                    panel_rect.x + 14,
+                    panel_rect.y + 46,
+                    line1,
+                    TEXT_PRIMARY,
+                );
+                draw_text(hdc, panel_rect.x + 14, panel_rect.y + 70, line2, TEXT_MUTED);
+            }
+
+            // Panneau de personnalisation (sous l'aperçu)
+            if let Some(panel) = display.custom_panel.as_ref() {
+                let _ = SelectObject(hdc, HGDIOBJ(state.font_small.0));
+                paint_custom_panel(hdc, panel, &display.prefs, display, width, height);
+            }
+
+            let _ = SelectObject(hdc, old_font);
+        }
+    }
+
+    unsafe fn paint_monitor_zones(hdc: HDC, state: &WindowState, rects: &MonitorPreviewRects) {
+        let prefs = &state.display.prefs;
+        unsafe {
+            // Start pill
+            rounded_fill_border(
+                hdc,
+                rects.start,
+                Rgba(18, 22, 30, 240),
+                Rgba(71, 85, 105, 255),
+                8,
+            );
+            let cx = rects.start.x
+                + if prefs.start_compact {
+                    rects.start.width as i32 / 2
+                } else {
+                    16
+                };
+            let cy = rects.start.y + rects.start.height as i32 / 2;
+            let tile = (rects.start.height as i32 / 7).clamp(3, 5);
+            let win_blue = Rgba(0, 164, 239, 255);
+            fill(
+                hdc,
+                Rect {
+                    x: cx - tile - 1,
+                    y: cy - tile - 1,
+                    width: tile as u32,
+                    height: tile as u32,
+                },
+                win_blue,
+            );
+            fill(
+                hdc,
+                Rect {
+                    x: cx + 1,
+                    y: cy - tile - 1,
+                    width: tile as u32,
+                    height: tile as u32,
+                },
+                win_blue,
+            );
+            fill(
+                hdc,
+                Rect {
+                    x: cx - tile - 1,
+                    y: cy + 1,
+                    width: tile as u32,
+                    height: tile as u32,
+                },
+                win_blue,
+            );
+            fill(
+                hdc,
+                Rect {
+                    x: cx + 1,
+                    y: cy + 1,
+                    width: tile as u32,
+                    height: tile as u32,
+                },
+                win_blue,
+            );
+            if !prefs.start_compact {
+                let _ = SelectObject(hdc, HGDIOBJ(state.font_small.0));
+                draw_text(
+                    hdc,
+                    rects.start.x + 28,
+                    rects.start.y + (rects.start.height as i32 - 14) / 2,
+                    "Start",
+                    TEXT_PRIMARY,
+                );
+            }
+
+            // Taskbar dock
+            let tb_radius = match prefs.taskbar_style {
+                TaskbarStyle::FullWidth | TaskbarStyle::Classic => 0,
+                TaskbarStyle::Dock => 8,
+                TaskbarStyle::Pill | TaskbarStyle::NotchedPill => (rects.taskbar.height / 2) as i32,
+            };
+            rounded_fill_border(
+                hdc,
+                rects.taskbar,
+                Rgba(18, 22, 30, 240),
+                Rgba(71, 85, 105, 255),
+                tb_radius,
+            );
+            let cfg_w = 42u32.min(rects.taskbar.width / 3);
+            let cfg_rect = Rect {
+                x: rects.taskbar.x + 5,
+                y: rects.taskbar.y + 5,
+                width: cfg_w,
+                height: rects.taskbar.height.saturating_sub(10).max(12),
+            };
+            rounded_fill(hdc, cfg_rect, Rgba(51, 80, 106, 255), 5);
+            let _ = SelectObject(hdc, HGDIOBJ(state.font_small.0));
+            draw_text(
+                hdc,
+                cfg_rect.x + 4,
+                cfg_rect.y + (cfg_rect.height as i32 - 13) / 2,
+                "Cfg",
+                TEXT_PRIMARY,
+            );
+
+            let icon_sz = prefs
+                .taskbar_icon_size
+                .min(rects.taskbar.height.saturating_sub(10))
+                .max(10);
+            let mut ix = cfg_rect.x + cfg_rect.width as i32 + 7;
+            let colors = [
+                Rgba(250, 204, 21, 255),
+                Rgba(59, 130, 246, 255),
+                Rgba(56, 189, 248, 255),
+                Rgba(168, 85, 247, 255),
+            ];
+            for (idx, col) in colors.iter().enumerate() {
+                if ix + icon_sz as i32 > rects.taskbar.x + rects.taskbar.width as i32 - 6 {
+                    break;
+                }
+                let ir = Rect {
+                    x: ix,
+                    y: rects.taskbar.y + (rects.taskbar.height as i32 - icon_sz as i32) / 2,
+                    width: icon_sz,
+                    height: icon_sz,
+                };
+                rounded_fill(hdc, ir, *col, 4);
+                if idx == 0 {
+                    fill(
+                        hdc,
+                        Rect {
+                            x: ir.x + 3,
+                            y: rects.taskbar.y + rects.taskbar.height as i32 - 3,
+                            width: icon_sz.saturating_sub(6),
+                            height: 2,
+                        },
+                        ACCENT,
+                    );
+                }
+                ix += icon_sz as i32 + 6;
+            }
+
+            // Pills
+            rounded_fill_border(
+                hdc,
+                rects.pills,
+                Rgba(48, 42, 62, 240),
+                Rgba(100, 90, 128, 255),
+                8,
+            );
+            let mut pill_items = Vec::new();
+            if prefs.pill_weather {
+                pill_items.push("18°");
+            }
+            if prefs.pill_media {
+                pill_items.push("♪");
+            }
+            if prefs.pill_stats {
+                pill_items.push("CPU");
+            }
+            if prefs.pill_network {
+                pill_items.push("WiFi");
+            }
+            let pill_label = if pill_items.is_empty() {
+                "Pills".to_string()
+            } else {
+                pill_items.join(" · ")
+            };
+            draw_text(
+                hdc,
+                rects.pills.x + 7,
+                rects.pills.y + (rects.pills.height as i32 - 13) / 2,
+                &truncate_label(&pill_label, 14),
+                TEXT_PRIMARY,
+            );
+
+            // Tray
+            rounded_fill_border(
+                hdc,
+                rects.tray,
+                Rgba(34, 52, 44, 240),
+                Rgba(74, 110, 94, 255),
+                8,
+            );
+            let mut tray_parts = Vec::new();
+            if prefs.tray_hidden_zone {
+                tray_parts.push("^");
+            }
+            if prefs.tray_show_time {
+                tray_parts.push(if prefs.tray_24h { "14:55" } else { "2:55P" });
+            }
+            if prefs.tray_show_date {
+                tray_parts.push("29/12");
+            }
+            let tray_label = if tray_parts.is_empty() {
+                "Tray".to_string()
+            } else {
+                tray_parts.join(" ")
+            };
+            draw_text(
+                hdc,
+                rects.tray.x + 7,
+                rects.tray.y + (rects.tray.height as i32 - 13) / 2,
+                &truncate_label(&tray_label, 14),
+                TEXT_PRIMARY,
+            );
+        }
+    }
+
+    fn custom_panel_rect(client_width: u32, client_height: u32, panel: &CustomPanelState) -> Rect {
+        let h = match panel.target {
+            CustomTarget::Start => 96,
+            CustomTarget::Wallpaper => 148,
+            _ => 176,
+        };
+        Rect {
+            x: 22,
+            y: client_height as i32 - h as i32 - 18,
+            width: client_width.saturating_sub(44),
+            height: h,
+        }
+    }
+
+    unsafe fn paint_custom_panel(hdc: HDC, panel: &CustomPanelState, prefs: &ElementPrefs, display: &PanelDisplay, client_w: u32, client_h: u32) {
+        let rect = custom_panel_rect(client_w, client_h, panel);
+        unsafe {
+            rounded_fill_border(hdc, rect, BG_HEADER, ACCENT, 10);
+            let title = match panel.target {
+                CustomTarget::Taskbar => "PERSONNALISER · TASKBAR",
+                CustomTarget::Tray => "PERSONNALISER · TRAY",
+                CustomTarget::Pills => "PERSONNALISER · PILLS",
+                CustomTarget::Start => "PERSONNALISER · START",
+                CustomTarget::Wallpaper => "PERSONNALISER · FOND D'ÉCRAN",
+            };
+            draw_text(hdc, rect.x + 12, rect.y + 10, title, ACCENT);
+
+            let screen_name = display
+                .screens
+                .iter()
+                .find(|s| s.id == panel.screen_id)
+                .map(|s| s.name.as_str())
+                .unwrap_or("écran");
+            let desktop_name = display
+                .desktop_options
+                .iter()
+                .find(|(id, _)| *id == panel.desktop_id)
+                .map(|(_, n)| n.as_str())
+                .unwrap_or("bureau");
+            let subtitle = format!("Cible: {} / {}", desktop_name, screen_name);
+            draw_text(hdc, rect.x + 260, rect.y + 10, &truncate_label(&subtitle, 60), TEXT_MUTED);
+
+            let on_off = |enabled: bool| if enabled { "ON" } else { "OFF" };
+            let rows: Vec<String> = match panel.target {
+                CustomTarget::Taskbar => vec![
+                    format!("Forme : {}", taskbar_style_name(&prefs.taskbar_style)),
+                    format!("Longueur : {}%   [- / +]", prefs.taskbar_length_pct),
+                    format!("Hauteur : {}px    [- / +]", prefs.taskbar_height_px),
+                    format!("Taille icônes : {}px [- / +]", prefs.taskbar_icon_size),
+                    "Fermer".into(),
+                ],
+                CustomTarget::Tray => vec![
+                    format!("Afficher date : {}", on_off(prefs.tray_show_date)),
+                    format!("Afficher heure : {}", on_off(prefs.tray_show_time)),
+                    format!("Format : {}", if prefs.tray_24h { "24h" } else { "12h" }),
+                    format!("Icônes cachées : {}", on_off(prefs.tray_hidden_zone)),
+                    "Fermer".into(),
+                ],
+                CustomTarget::Pills => vec![
+                    format!("Widget Météo : {}", on_off(prefs.pill_weather)),
+                    format!("Widget Média : {}", on_off(prefs.pill_media)),
+                    format!("Widget CPU/RAM : {}", on_off(prefs.pill_stats)),
+                    format!("Widget Réseau : {}", on_off(prefs.pill_network)),
+                    "Fermer".into(),
+                ],
+                CustomTarget::Start => vec![
+                    format!("Mode : {}", if prefs.start_compact { "Icône Win11" } else { "Complet" }),
+                    "Fermer".into(),
+                ],
+                CustomTarget::Wallpaper => {
+                    let current = display
+                        .wallpaper_path
+                        .clone()
+                        .unwrap_or_else(|| "(aucun)".into());
+                    vec![
+                        "Changer le fond d'écran... (explorateur)".into(),
+                        "Appliquer au bureau virtuel sélectionné".into(),
+                        format!("Actuel: {}", truncate_label(&current, 72)),
+                        "Fermer".into(),
+                    ]
+                }
+            };
+
+            for (index, text) in rows.iter().enumerate() {
+                let row_rect = Rect {
+                    x: rect.x + 8,
+                    y: rect.y + 34 + index as i32 * 28,
+                    width: rect.width.saturating_sub(16),
+                    height: 24,
+                };
+                rounded_fill(hdc, row_rect, BG_PILL, 5);
+                draw_text(hdc, row_rect.x + 8, row_rect.y + 5, text, TEXT_PRIMARY);
+            }
+        }
+    }
+
+    fn taskbar_style_name(style: &TaskbarStyle) -> &'static str {
+        match style {
+            TaskbarStyle::FullWidth => "FullWidth",
+            TaskbarStyle::Dock => "Dock",
+            TaskbarStyle::Pill => "Pill",
+            TaskbarStyle::NotchedPill => "NotchedPill",
+            TaskbarStyle::Classic => "Classic",
+        }
+    }
+
+    fn truncate_label(value: &str, max_chars: usize) -> String {
+        let mut chars = value.chars();
+        let truncated: String = chars.by_ref().take(max_chars).collect();
+        if chars.next().is_some() {
+            format!("{truncated}…")
+        } else {
+            truncated
+        }
+    }
+
+    unsafe fn draw_text(hdc: HDC, x: i32, y: i32, text: &str, color: Rgba) {
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        unsafe {
+            let previous = SetTextColor(hdc, to_colorref(color));
+            let _ = TextOutW(hdc, x, y, &wide);
+            let _ = SetTextColor(hdc, previous);
         }
     }
 
@@ -391,24 +1818,37 @@ mod windows_renderer {
     }
 
     unsafe fn rounded_fill(hdc: HDC, rect: Rect, color: Rgba, radius: i32) {
+        unsafe { rounded_fill_border(hdc, rect, color, color, radius) };
+    }
+
+    unsafe fn rounded_fill_border(
+        hdc: HDC,
+        rect: Rect,
+        fill_color: Rgba,
+        border_color: Rgba,
+        radius: i32,
+    ) {
         if radius == 0 {
-            unsafe { fill(hdc, rect, color) };
+            unsafe {
+                fill(hdc, rect, fill_color);
+                if border_color != fill_color {
+                    frame(hdc, rect, border_color);
+                }
+            }
             return;
         }
-        let brush = unsafe { CreateSolidBrush(to_colorref(color)) };
+        let brush = unsafe { CreateSolidBrush(to_colorref(fill_color)) };
+        let pen = unsafe { CreatePen(PS_SOLID, 1, to_colorref(border_color)) };
         let right = rect.x + rect.width as i32;
         let bottom = rect.y + rect.height as i32;
+        let previous_brush = unsafe { SelectObject(hdc, HGDIOBJ(brush.0)) };
+        let previous_pen = unsafe { SelectObject(hdc, HGDIOBJ(pen.0)) };
         unsafe {
-            let _ = windows::Win32::Graphics::Gdi::RoundRect(
-                hdc,
-                rect.x,
-                rect.y,
-                right,
-                bottom,
-                radius * 2,
-                radius * 2,
-            );
+            let _ = RoundRect(hdc, rect.x, rect.y, right, bottom, radius * 2, radius * 2);
+            let _ = SelectObject(hdc, previous_pen);
+            let _ = SelectObject(hdc, previous_brush);
             let _ = DeleteObject(HGDIOBJ(brush.0));
+            let _ = DeleteObject(HGDIOBJ(pen.0));
         }
     }
 
@@ -426,52 +1866,36 @@ mod windows_renderer {
         }
     }
 
-    unsafe fn paint_bitmap(hdc: HDC, rect: Rect, path: &str) -> bool {
-        let Some(bitmap) = (unsafe { load_wic_bitmap(path) }) else {
-            return false;
-        };
+    unsafe fn paint_cached_bitmap(hdc: HDC, rect: Rect, bitmap: HBITMAP, size: (i32, i32)) {
+        if size.0 <= 0 || size.1 <= 0 {
+            return;
+        }
         let source = unsafe { CreateCompatibleDC(Some(hdc)) };
         if source.is_invalid() {
-            unsafe {
-                let _ = DeleteObject(HGDIOBJ(bitmap.0));
-            }
-            return false;
+            return;
         }
         let previous = unsafe { SelectObject(source, HGDIOBJ(bitmap.0)) };
-        let mut info = BITMAP::default();
-        let valid = unsafe {
-            GetObjectW(
-                HGDIOBJ(bitmap.0),
-                std::mem::size_of::<BITMAP>() as i32,
-                Some((&mut info as *mut BITMAP).cast()),
-            )
-        } != 0;
-        if valid {
-            unsafe {
-                let _ = StretchBlt(
-                    hdc,
-                    rect.x,
-                    rect.y,
-                    rect.width as i32,
-                    rect.height as i32,
-                    Some(source),
-                    0,
-                    0,
-                    info.bmWidth,
-                    info.bmHeight,
-                    SRCCOPY,
-                );
-            }
-        }
         unsafe {
+            let _ = SetStretchBltMode(hdc, HALFTONE);
+            let _ = StretchBlt(
+                hdc,
+                rect.x,
+                rect.y,
+                rect.width as i32,
+                rect.height as i32,
+                Some(source),
+                0,
+                0,
+                size.0,
+                size.1,
+                SRCCOPY,
+            );
             let _ = SelectObject(source, previous);
             let _ = DeleteDC(source);
-            let _ = DeleteObject(HGDIOBJ(bitmap.0));
         }
-        valid
     }
 
-    unsafe fn load_wic_bitmap(path: &str) -> Option<HBITMAP> {
+    unsafe fn load_wic_bitmap(path: &str) -> Option<(HBITMAP, i32, i32)> {
         let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         let factory: IWICImagingFactory =
             unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()? };
@@ -540,11 +1964,209 @@ mod windows_renderer {
         unsafe {
             std::ptr::copy_nonoverlapping(pixels.as_ptr(), bits.cast(), pixels.len());
         }
-        Some(bitmap)
+        let mut bm = BITMAP::default();
+        let _ = unsafe {
+            GetObjectW(
+                HGDIOBJ(bitmap.0),
+                std::mem::size_of::<BITMAP>() as i32,
+                Some((&mut bm as *mut BITMAP).cast()),
+            )
+        };
+        Some((bitmap, width as i32, height as i32))
     }
 
     fn to_colorref(color: Rgba) -> COLORREF {
         COLORREF(u32::from(color.0) | (u32::from(color.1) << 8) | (u32::from(color.2) << 16))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use ms_core::{Element, Screen, SurfaceConfig, VirtualDesktop};
+
+        fn surface_element(
+            id: u128,
+            kind: ElementKind,
+            properties: BTreeMap<String, String>,
+        ) -> Element {
+            Element {
+                id: Id::from_u128(id),
+                kind,
+                bounds: Rect {
+                    x: 0,
+                    y: 0,
+                    width: 1920,
+                    height: 1080,
+                },
+                enabled: true,
+                properties,
+            }
+        }
+
+        fn two_desktop_profile() -> (Profile, Id, Id, Id) {
+            let first_desktop = Id::from_u128(10);
+            let second_desktop = Id::from_u128(11);
+            let screen_id = Id::from_u128(20);
+            let screen = Screen {
+                id: screen_id,
+                device_path: String::new(),
+                edid_fingerprint: None,
+                name: "DISPLAY1".into(),
+                bounds: Rect {
+                    x: 0,
+                    y: 0,
+                    width: 1920,
+                    height: 1080,
+                },
+                work_area: Rect {
+                    x: 0,
+                    y: 0,
+                    width: 1920,
+                    height: 1040,
+                },
+                dpi: 96,
+                primary: true,
+            };
+            let profile = Profile {
+                id: Id::from_u128(1),
+                name: "Test".into(),
+                desktops: vec![
+                    VirtualDesktop {
+                        id: first_desktop,
+                        name: "Travail".into(),
+                        ordinal: 0,
+                    },
+                    VirtualDesktop {
+                        id: second_desktop,
+                        name: "Personnel".into(),
+                        ordinal: 1,
+                    },
+                ],
+                screens: vec![screen],
+                elements: Vec::new(),
+                surfaces: vec![
+                    SurfaceConfig {
+                        desktop_id: first_desktop,
+                        screen_id,
+                        elements: vec![
+                            surface_element(
+                                31,
+                                ElementKind::Taskbar {
+                                    style: TaskbarStyle::Dock,
+                                },
+                                BTreeMap::new(),
+                            ),
+                            surface_element(
+                                32,
+                                ElementKind::Wallpaper,
+                                BTreeMap::from([("wallpaper_path".into(), "work.jpg".into())]),
+                            ),
+                        ],
+                    },
+                    SurfaceConfig {
+                        desktop_id: second_desktop,
+                        screen_id,
+                        elements: vec![
+                            surface_element(
+                                33,
+                                ElementKind::Taskbar {
+                                    style: TaskbarStyle::Pill,
+                                },
+                                BTreeMap::new(),
+                            ),
+                            surface_element(
+                                34,
+                                ElementKind::Wallpaper,
+                                BTreeMap::from([("wallpaper_path".into(), "personal.jpg".into())]),
+                            ),
+                        ],
+                    },
+                ],
+            };
+            (profile, first_desktop, second_desktop, screen_id)
+        }
+
+        #[test]
+        fn desktop_card_hit_test_returns_the_clicked_desktop() {
+            let layout = PanelLayout::new(1280, 760);
+            let desktop_ids = [Id::from_u128(10), Id::from_u128(11)];
+            let second_card = layout.desktop_card(1, desktop_ids.len());
+
+            assert_eq!(
+                desktop_card_at(&layout, &desktop_ids, second_card.x + 5, second_card.y + 5),
+                Some(desktop_ids[1])
+            );
+            assert_eq!(
+                desktop_card_at(
+                    &layout,
+                    &desktop_ids,
+                    layout.header.x + 2,
+                    layout.header.y + 2
+                ),
+                None
+            );
+        }
+
+        #[test]
+        fn selected_desktop_resolves_its_own_taskbar_and_wallpaper() {
+            let (profile, first, second, screen_id) = two_desktop_profile();
+
+            assert_eq!(
+                preferences_for_surface(&profile, first, screen_id).taskbar_style,
+                TaskbarStyle::Dock
+            );
+            assert_eq!(
+                preferences_for_surface(&profile, second, screen_id).taskbar_style,
+                TaskbarStyle::Pill
+            );
+            assert_eq!(
+                wallpaper_path_for_surface(&profile, first, screen_id, Some("system.jpg")),
+                Some("work.jpg".into())
+            );
+            assert_eq!(
+                wallpaper_path_for_surface(&profile, second, screen_id, Some("system.jpg")),
+                Some("personal.jpg".into())
+            );
+            assert_eq!(
+                wallpaper_path_for_surface(&profile, first, Id::from_u128(99), Some("system.jpg")),
+                Some("system.jpg".into())
+            );
+        }
+
+        #[test]
+        fn desktop_cards_clear_header_and_preview_labels_sit_below_cards() {
+            let layout = PanelLayout::new(1280, 760);
+            let cards: Vec<_> = (0..3).map(|index| layout.desktop_card(index, 3)).collect();
+            let header_bottom = layout.header.y + layout.header.height as i32;
+            let cards_bottom = cards[0].y + cards[0].height as i32;
+
+            assert!(cards.iter().all(|card| card.y >= header_bottom));
+
+            let screens = [
+                ScreenInfo {
+                    id: Id::from_u128(1),
+                    name: "DISPLAY1".into(),
+                    width: 1920,
+                    height: 1080,
+                },
+                ScreenInfo {
+                    id: Id::from_u128(2),
+                    name: "DISPLAY2".into(),
+                    width: 1920,
+                    height: 1200,
+                },
+            ];
+            let monitors = compute_side_by_side_monitors(
+                layout.preview_area,
+                &screens,
+                &ElementPrefs::default(),
+            );
+
+            assert!(monitors.iter().all(|(_, rects)| {
+                let label_y = rects.monitor.y - 20;
+                label_y >= cards_bottom && label_y - cards_bottom <= 16
+            }));
+        }
     }
 }
 

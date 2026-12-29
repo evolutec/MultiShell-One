@@ -48,6 +48,8 @@ pub fn empty_snapshot() -> Snapshot {
         screens: vec![primary_screen()],
         virtual_desktops: VirtualDesktopSnapshot::unsupported(),
         capabilities: Capabilities::default(),
+        observed_elements: Vec::new(),
+        observed_elements_complete: false,
     }
 }
 
@@ -96,5 +98,7 @@ pub fn multi_screen_snapshot() -> Snapshot {
             dwm_thumbnails: true,
             ..Capabilities::default()
         },
+        observed_elements: Vec::new(),
+        observed_elements_complete: false,
     }
 }

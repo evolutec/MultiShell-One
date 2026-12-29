@@ -6,10 +6,11 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
 use thiserror::Error;
 
-pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_VERSION: u32 = 3;
 const LEGACY_SCHEMA_VERSION: u32 = 1;
+const NUMERIC_ID_SCHEMA_VERSION: u32 = 2;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Id(u128);
 
 impl Id {
@@ -18,6 +19,46 @@ impl Id {
     }
     pub const fn value(self) -> u128 {
         self.0
+    }
+}
+
+impl std::fmt::Display for Id {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let value = self.0;
+        write!(
+            formatter,
+            "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
+            (value >> 96) as u32,
+            (value >> 80) as u16,
+            (value >> 64) as u16,
+            (value >> 48) as u16,
+            value & 0x0000_ffff_ffff_ffff
+        )
+    }
+}
+
+impl Serialize for Id {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(&self.to_string())
+    }
+}
+
+impl<'de> Deserialize<'de> for Id {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = String::deserialize(deserializer)?;
+        let compact = value.replace('-', "");
+        if compact.len() != 32 || !compact.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(serde::de::Error::custom("identifiant UUID invalide"));
+        }
+        u128::from_str_radix(&compact, 16)
+            .map(Self)
+            .map_err(serde::de::Error::custom)
     }
 }
 
@@ -184,6 +225,39 @@ pub struct Snapshot {
     pub screens: Vec<Screen>,
     pub virtual_desktops: VirtualDesktopSnapshot,
     pub capabilities: Capabilities,
+    /// Éléments réellement observés par les backends qui savent les lire.
+    /// L'absence d'une entrée n'implique pas que l'élément soit désactivé.
+    #[serde(default)]
+    pub observed_elements: Vec<ObservedElement>,
+    /// Vrai seulement si le backend a observé tous les éléments de ce snapshot.
+    #[serde(default)]
+    pub observed_elements_complete: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObservedElement {
+    pub desktop_id: Option<Id>,
+    pub screen_id: Option<Id>,
+    pub element: Element,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DiffStatus {
+    Added,
+    Removed,
+    Modified,
+    Unchanged,
+    Unobserved,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ElementDiff {
+    pub desktop_id: Option<Id>,
+    pub screen_id: Option<Id>,
+    pub element_id: Id,
+    pub desired: Option<Element>,
+    pub observed: Option<Element>,
+    pub status: DiffStatus,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -363,6 +437,101 @@ pub enum ValidationError {
     DuplicateSurface,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ValidationCode {
+    UnsupportedSchema,
+    NoProfile,
+    NoVirtualDesktop,
+    NoScreen,
+    ActiveProfileMissing,
+    DuplicateId,
+    InvalidDpi,
+    InvalidGeometry,
+    EmptyName,
+    ElementMissing,
+    ProfileMissing,
+    NotATaskbar,
+    SurfaceReferenceMissing,
+    DuplicateSurface,
+}
+
+/// Message sans détails internes pour l'interface, associé au diagnostic
+/// complet destiné aux logs ou à l'export de diagnostic.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ErrorReport {
+    pub code: ValidationCode,
+    pub user_message: String,
+    pub diagnostic_message: String,
+}
+
+impl ValidationError {
+    pub fn report(&self) -> ErrorReport {
+        let (code, user_message) = match self {
+            Self::UnsupportedSchema { .. } => (
+                ValidationCode::UnsupportedSchema,
+                "Cette configuration utilise une version qui n’est pas prise en charge.",
+            ),
+            Self::NoProfile => (
+                ValidationCode::NoProfile,
+                "La configuration ne contient aucun profil.",
+            ),
+            Self::NoVirtualDesktop => (
+                ValidationCode::NoVirtualDesktop,
+                "Ajoutez au moins un bureau virtuel au profil.",
+            ),
+            Self::NoScreen => (
+                ValidationCode::NoScreen,
+                "Ajoutez au moins un écran au profil.",
+            ),
+            Self::ActiveProfileMissing => (
+                ValidationCode::ActiveProfileMissing,
+                "Le profil actif est introuvable. Choisissez un profil valide.",
+            ),
+            Self::DuplicateId(_) => (
+                ValidationCode::DuplicateId,
+                "La configuration contient des identifiants en double.",
+            ),
+            Self::InvalidDpi(_) => (
+                ValidationCode::InvalidDpi,
+                "La valeur DPI d’un écran est invalide.",
+            ),
+            Self::InvalidGeometry(_) => (
+                ValidationCode::InvalidGeometry,
+                "Les dimensions ou la position d’un écran sont invalides.",
+            ),
+            Self::EmptyName => (
+                ValidationCode::EmptyName,
+                "Le nom d’un profil ou d’un bureau ne peut pas être vide.",
+            ),
+            Self::ElementMissing { .. } => (
+                ValidationCode::ElementMissing,
+                "L’élément sélectionné n’existe plus dans ce profil.",
+            ),
+            Self::ProfileMissing(_) => (
+                ValidationCode::ProfileMissing,
+                "Le profil sélectionné n’existe plus.",
+            ),
+            Self::NotATaskbar(_) => (
+                ValidationCode::NotATaskbar,
+                "Cet élément ne peut pas recevoir un réglage de taskbar.",
+            ),
+            Self::SurfaceReferenceMissing => (
+                ValidationCode::SurfaceReferenceMissing,
+                "Le bureau ou l’écran ciblé n’existe plus dans ce profil.",
+            ),
+            Self::DuplicateSurface => (
+                ValidationCode::DuplicateSurface,
+                "Le profil contient plusieurs réglages pour le même couple bureau/écran.",
+            ),
+        };
+        ErrorReport {
+            code,
+            user_message: user_message.into(),
+            diagnostic_message: self.to_string(),
+        }
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum MigrationError {
     #[error("JSON invalide: {0}")]
@@ -463,11 +632,12 @@ impl SettingsDocument {
         self.profiles.iter().find(|p| p.id == self.active_profile)
     }
 
-    fn surface_elements_mut(
+    fn surface_element_mut(
         profile: &mut Profile,
         desktop_id: Id,
         screen_id: Id,
-    ) -> Result<&mut Vec<Element>, ValidationError> {
+        element_id: Id,
+    ) -> Result<&mut Element, ValidationError> {
         if !profile
             .desktops
             .iter()
@@ -476,6 +646,11 @@ impl SettingsDocument {
         {
             return Err(ValidationError::SurfaceReferenceMissing);
         }
+        let inherited = profile
+            .elements
+            .iter()
+            .find(|element| element.id == element_id)
+            .cloned();
         if !profile
             .surfaces
             .iter()
@@ -484,15 +659,32 @@ impl SettingsDocument {
             profile.surfaces.push(SurfaceConfig {
                 desktop_id,
                 screen_id,
-                elements: profile.elements.clone(),
+                elements: Vec::new(),
             });
         }
-        Ok(&mut profile
+        let profile_id = profile.id;
+        let surface = profile
             .surfaces
             .iter_mut()
             .find(|surface| surface.desktop_id == desktop_id && surface.screen_id == screen_id)
-            .expect("surface créée ou déjà présente")
-            .elements)
+            .expect("surface créée ou déjà présente");
+        if !surface
+            .elements
+            .iter()
+            .any(|element| element.id == element_id)
+        {
+            if let Some(inherited) = inherited {
+                surface.elements.push(inherited);
+            }
+        }
+        surface
+            .elements
+            .iter_mut()
+            .find(|element| element.id == element_id)
+            .ok_or(ValidationError::ElementMissing {
+                profile_id,
+                element_id,
+            })
     }
 
     pub fn apply_command(&mut self, command: Command) -> Result<Event, ValidationError> {
@@ -571,13 +763,8 @@ impl SettingsDocument {
                     .iter_mut()
                     .find(|profile| profile.id == profile_id)
                     .ok_or(ValidationError::ProfileMissing(profile_id))?;
-                let element = Self::surface_elements_mut(profile, desktop_id, screen_id)?
-                    .iter_mut()
-                    .find(|element| element.id == element_id)
-                    .ok_or(ValidationError::ElementMissing {
-                        profile_id,
-                        element_id,
-                    })?;
+                let element =
+                    Self::surface_element_mut(profile, desktop_id, screen_id, element_id)?;
                 element.enabled = enabled;
                 Ok(Event::SurfaceElementEnabledChanged {
                     profile_id,
@@ -599,13 +786,8 @@ impl SettingsDocument {
                     .iter_mut()
                     .find(|profile| profile.id == profile_id)
                     .ok_or(ValidationError::ProfileMissing(profile_id))?;
-                let element = Self::surface_elements_mut(profile, desktop_id, screen_id)?
-                    .iter_mut()
-                    .find(|element| element.id == element_id)
-                    .ok_or(ValidationError::ElementMissing {
-                        profile_id,
-                        element_id,
-                    })?;
+                let element =
+                    Self::surface_element_mut(profile, desktop_id, screen_id, element_id)?;
                 if !matches!(element.kind, ElementKind::Taskbar { .. }) {
                     return Err(ValidationError::NotATaskbar(element_id));
                 }
@@ -694,16 +876,110 @@ impl SettingsDocument {
 }
 
 impl Profile {
-    pub fn elements_for_surface(&self, desktop_id: Id, screen_id: Id) -> &[Element] {
-        self.surfaces
+    /// Résout l'héritage profil → couple bureau/écran. Les éléments explicites
+    /// de la surface remplacent ceux du profil qui portent le même identifiant.
+    pub fn elements_for_surface(&self, desktop_id: Id, screen_id: Id) -> Vec<Element> {
+        let mut elements = self.elements.clone();
+        if let Some(surface) = self
+            .surfaces
             .iter()
             .find(|surface| surface.desktop_id == desktop_id && surface.screen_id == screen_id)
-            .map(|surface| surface.elements.as_slice())
-            .unwrap_or(self.elements.as_slice())
+        {
+            for override_element in &surface.elements {
+                if let Some(inherited) = elements
+                    .iter_mut()
+                    .find(|element| element.id == override_element.id)
+                {
+                    *inherited = override_element.clone();
+                } else {
+                    elements.push(override_element.clone());
+                }
+            }
+        }
+        elements
+    }
+
+    /// Supprime le remplacement local et fait réapparaître la valeur héritée.
+    pub fn reset_surface_override(
+        &mut self,
+        desktop_id: Id,
+        screen_id: Id,
+        element_id: Id,
+    ) -> bool {
+        let Some(surface) = self
+            .surfaces
+            .iter_mut()
+            .find(|surface| surface.desktop_id == desktop_id && surface.screen_id == screen_id)
+        else {
+            return false;
+        };
+        let original_len = surface.elements.len();
+        surface.elements.retain(|element| element.id != element_id);
+        surface.elements.len() != original_len
+    }
+
+    /// Compare l'état désiré du profil à ce que le snapshot a effectivement
+    /// observé. Les éléments absents du snapshot sont marqués `Unobserved`.
+    pub fn diff(&self, snapshot: &Snapshot) -> Vec<ElementDiff> {
+        type DiffKey = (Option<Id>, Option<Id>, Id);
+
+        let mut desired = BTreeMap::<DiffKey, Element>::new();
+        for element in &self.elements {
+            desired.insert((None, None, element.id), element.clone());
+        }
+        for surface in &self.surfaces {
+            for element in self.elements_for_surface(surface.desktop_id, surface.screen_id) {
+                desired.insert(
+                    (
+                        Some(surface.desktop_id),
+                        Some(surface.screen_id),
+                        element.id,
+                    ),
+                    element,
+                );
+            }
+        }
+
+        let mut observed = BTreeMap::<DiffKey, Element>::new();
+        for entry in &snapshot.observed_elements {
+            observed.insert(
+                (entry.desktop_id, entry.screen_id, entry.element.id),
+                entry.element.clone(),
+            );
+        }
+
+        let keys = desired
+            .keys()
+            .chain(observed.keys())
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>();
+
+        keys.into_iter()
+            .map(|(desktop_id, screen_id, element_id)| {
+                let wanted = desired.get(&(desktop_id, screen_id, element_id)).cloned();
+                let actual = observed.get(&(desktop_id, screen_id, element_id)).cloned();
+                let status = match (&wanted, &actual) {
+                    (Some(_), None) if snapshot.observed_elements_complete => DiffStatus::Added,
+                    (Some(_), None) => DiffStatus::Unobserved,
+                    (None, Some(_)) => DiffStatus::Removed,
+                    (Some(wanted), Some(actual)) if wanted == actual => DiffStatus::Unchanged,
+                    (Some(_), Some(_)) => DiffStatus::Modified,
+                    (None, None) => unreachable!("la clé vient d'une des deux collections"),
+                };
+                ElementDiff {
+                    desktop_id,
+                    screen_id,
+                    element_id,
+                    desired: wanted,
+                    observed: actual,
+                    status,
+                }
+            })
+            .collect()
     }
 }
 
-/// Migre un document JSON de la version 1 vers la version courante.
+/// Migre un document JSON de la version 1 ou 2 vers la version courante.
 /// La fonction retourne un JSON canonique validé et ne modifie jamais l'entrée.
 pub fn migrate_json(input: &str) -> Result<String, MigrationError> {
     let mut value: Value = serde_json::from_str(input)?;
@@ -712,15 +988,36 @@ pub fn migrate_json(input: &str) -> Result<String, MigrationError> {
         .and_then(Value::as_u64)
         .unwrap_or(LEGACY_SCHEMA_VERSION as u64) as u32;
     match version {
-        LEGACY_SCHEMA_VERSION => {
-            value["schema_version"] = Value::from(SCHEMA_VERSION);
-        }
+        LEGACY_SCHEMA_VERSION | NUMERIC_ID_SCHEMA_VERSION => migrate_numeric_ids(&mut value),
         SCHEMA_VERSION => {}
         other => return Err(MigrationError::UnsupportedSchema(other)),
     }
+    value["schema_version"] = Value::from(SCHEMA_VERSION);
     let document: SettingsDocument = serde_json::from_value(value)?;
     document.validate()?;
     Ok(serde_json::to_string_pretty(&document)?)
+}
+
+fn migrate_numeric_ids(value: &mut Value) {
+    match value {
+        Value::Array(values) => values.iter_mut().for_each(migrate_numeric_ids),
+        Value::Object(object) => {
+            for (key, value) in object.iter_mut() {
+                if (key == "id" || key.ends_with("_id")) && value.is_number() {
+                    let number = match value {
+                        Value::Number(number) => number.to_string().parse::<u128>().ok(),
+                        _ => None,
+                    };
+                    if let Some(number) = number {
+                        *value = Value::String(Id::from_u128(number).to_string());
+                    }
+                } else {
+                    migrate_numeric_ids(value);
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 #[cfg(test)]
@@ -779,6 +1076,8 @@ mod tests {
             screens: vec![],
             virtual_desktops: VirtualDesktopSnapshot::unsupported(),
             capabilities: Capabilities::default(),
+            observed_elements: Vec::new(),
+            observed_elements_complete: false,
         };
         assert_eq!(
             doc.build_apply_plan(snap.clone())
@@ -827,6 +1126,8 @@ mod tests {
             screens: vec![],
             virtual_desktops: VirtualDesktopSnapshot::unsupported(),
             capabilities: Capabilities::default(),
+            observed_elements: Vec::new(),
+            observed_elements_complete: false,
         };
         let operations = doc.build_apply_plan(snapshot).unwrap().operations;
         assert_eq!(operations.len(), 2);

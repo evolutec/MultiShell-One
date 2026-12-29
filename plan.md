@@ -758,13 +758,13 @@ Chaque pull request doit préciser :
 
 ### Phase 1 — Domaine versionné
 
-- [ ] stabiliser les identifiants ;
+- [x] stabiliser les identifiants avec un UUID textuel canonique au lieu de nombres JSON ;
 - [ ] finaliser les structures typées ;
-- [ ] ajouter les migrations ;
-- [ ] ajouter les commandes et événements ;
-- [ ] ajouter le diff ;
-- [ ] ajouter les erreurs utilisateur/diagnostic ;
-- [ ] ajouter les fixtures multi-écrans ;
+- [x] ajouter les migrations du schéma 1 et 2 vers le schéma UUID 3 ;
+- [x] ajouter les commandes et événements ;
+- [x] ajouter le diff entre éléments désirés et observés (`Unobserved` lorsque le backend ne fournit pas encore d'observation) ;
+- [x] ajouter une traduction stable des erreurs de validation en code, message utilisateur et détail de diagnostic ;
+- [x] ajouter les fixtures multi-écrans, coordonnées négatives et DPI mixtes ;
 - [ ] ajouter les tests de contrat.
 
 Critère de sortie : un profil peut être chargé, validé, migré, comparé à un snapshot et transformé en plan déterministe sans Windows.
@@ -796,16 +796,17 @@ Critère de sortie : l’application affiche un snapshot fiable sans modifier le
 ### Phase 4 — Preview et Settings
 
 - [ ] choisir le toolkit de rendu ;
-- [ ] créer la fenêtre preview ;
-- [ ] afficher les écrans ;
-- [ ] afficher les bureaux ;
-- [ ] afficher les éléments ;
-- [ ] ajouter hit-testing ;
-- [ ] ajouter halo et breadcrumb ;
-- [ ] ajouter Settings avec recherche ;
-- [ ] ajouter héritage écran/bureau/profil ;
-- [ ] ajouter diff avant/après ;
-- [ ] ajouter unsupported/partial success.
+- [x] créer la fenêtre preview ;
+- [x] afficher les écrans ;
+- [x] afficher les bureaux ;
+- [x] afficher les éléments ;
+- [x] ajouter hit-testing ;
+- [x] ajouter halo et breadcrumb ;
+- [x] ajouter Settings avec recherche ;
+- [x] ajouter l’héritage des éléments du profil vers chaque couple bureau/écran, avec remplacement local et retour à l’héritage ;
+- [x] ajouter diff avant/après pour l’élément sélectionné, avec état Windows non observé explicite ;
+- [x] exposer les capacités `unsupported` et `partial` dans les panneaux selon le snapshot observé ;
+- [ ] exposer les résultats `PartialSuccess` des plans d’application ;
 
 Critère de sortie : l’utilisateur peut sélectionner chaque élément dans le preview et modifier l’état désiré sans toucher au shell réel.
 

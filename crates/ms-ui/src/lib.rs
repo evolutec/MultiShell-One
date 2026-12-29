@@ -4,8 +4,13 @@ use ms_core::{Element, ElementKind, Id, Profile, Rect, Screen, Snapshot, Taskbar
 use ms_platform_windows::{TaskbarLayout, plan_taskbar_layout};
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SettingsSection {
+    Overview,
+    Profiles,
+    VirtualDesktops,
+    Screens,
+    Customization,
     Wallpaper,
     Taskbar,
     Icons,
@@ -16,6 +21,84 @@ pub enum SettingsSection {
     WindowLayouts,
     ControlCenter,
     Plugins,
+    Application,
+    Diagnostics,
+}
+
+impl SettingsSection {
+    pub const ALL: [Self; 17] = [
+        Self::Overview,
+        Self::Profiles,
+        Self::VirtualDesktops,
+        Self::Screens,
+        Self::Customization,
+        Self::Taskbar,
+        Self::Wallpaper,
+        Self::Icons,
+        Self::NotificationArea,
+        Self::Start,
+        Self::Pills,
+        Self::AltTab,
+        Self::WindowLayouts,
+        Self::ControlCenter,
+        Self::Plugins,
+        Self::Application,
+        Self::Diagnostics,
+    ];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Overview => "Vue d’ensemble",
+            Self::Profiles => "Profils",
+            Self::VirtualDesktops => "Bureaux virtuels",
+            Self::Screens => "Écrans",
+            Self::Customization => "Personnalisation",
+            Self::Wallpaper => "Fond d’écran",
+            Self::Taskbar => "Taskbar",
+            Self::Icons => "Icônes du bureau",
+            Self::NotificationArea => "Zone de notification",
+            Self::Start => "Menu Start",
+            Self::Pills => "Pills",
+            Self::AltTab => "Alt+Tab",
+            Self::WindowLayouts => "Layouts de fenêtres",
+            Self::ControlCenter => "Control Center",
+            Self::Plugins => "Plugins et applications",
+            Self::Application => "Application",
+            Self::Diagnostics => "Diagnostics",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Overview => "Résumé de la configuration et de son état.",
+            Self::Profiles => "Choisissez le profil de personnalisation actif.",
+            Self::VirtualDesktops => "Associez une configuration à chaque bureau virtuel.",
+            Self::Screens => "Consultez la géométrie, le DPI et l’état des écrans.",
+            Self::Customization => "Configurez le shell visuel sans modifier Windows.",
+            Self::Wallpaper => "Fond d’écran par bureau et par écran.",
+            Self::Taskbar => "Style et aperçu de la barre des tâches.",
+            Self::Icons => "Disposition et visibilité des icônes du bureau.",
+            Self::NotificationArea => "Éléments visibles dans la zone de notification.",
+            Self::Start => "Modèle et aperçu du panneau Start.",
+            Self::Pills => "Modèle et aperçu des Pills.",
+            Self::AltTab => "Présentation du sélecteur de fenêtres.",
+            Self::WindowLayouts => "Agencement et disposition des fenêtres.",
+            Self::ControlCenter => "Modèle et aperçu du Control Center.",
+            Self::Plugins => "Applications épinglées et widgets déclaratifs.",
+            Self::Application => "Préférences générales de MultiShell-One.",
+            Self::Diagnostics => "Capacités Windows et diagnostics de découverte.",
+        }
+    }
+
+    pub fn matches_search(self, query: &str) -> bool {
+        let query = query.trim();
+        query.is_empty()
+            || self.title().to_lowercase().contains(&query.to_lowercase())
+            || self
+                .description()
+                .to_lowercase()
+                .contains(&query.to_lowercase())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -113,6 +196,7 @@ pub struct SettingsNavigation {
 #[derive(Debug, Clone, Default)]
 pub struct PreviewModel {
     pub selection: Option<SelectionPath>,
+    pub selected_visual: Option<(Id, PreviewVisualKind)>,
     pub show_unsupported: bool,
 }
 
@@ -129,7 +213,8 @@ impl PreviewModel {
         x: i32,
         y: i32,
     ) -> Option<PreviewHit> {
-        self.hit_test_elements(profile.elements_for_surface(desktop_id, screen_id), x, y)
+        let elements = profile.elements_for_surface(desktop_id, screen_id);
+        self.hit_test_elements(&elements, x, y)
     }
 
     fn hit_test_elements(&self, elements: &[Element], x: i32, y: i32) -> Option<PreviewHit> {
@@ -151,11 +236,7 @@ impl PreviewModel {
     ) -> PreviewRenderScene {
         let mut commands = Vec::with_capacity(preview.elements.len() + 1);
         for visual in &preview.elements {
-            let selected = self.selection.as_ref().is_some_and(|selection| {
-                selection.desktop_id == Some(preview.desktop_id)
-                    && selection.screen_id == Some(visual.screen_id)
-                    && selection.element_id == visual.configured_element_id
-            });
+            let selected = self.selected_visual == Some((visual.screen_id, visual.kind));
             match visual.kind {
                 PreviewVisualKind::Wallpaper => {
                     let source = configured_property(
@@ -219,6 +300,7 @@ impl PreviewModel {
             section,
         };
         self.select(navigation.selection.clone());
+        self.selected_visual = Some((visual.screen_id, visual.kind));
         Some(navigation)
     }
 
@@ -228,8 +310,8 @@ impl PreviewModel {
         desktop_id: Id,
         screen: &Screen,
     ) -> TaskbarLayout {
-        let style = profile
-            .elements_for_surface(desktop_id, screen.id)
+        let elements = profile.elements_for_surface(desktop_id, screen.id);
+        let style = elements
             .iter()
             .find_map(|element| match element.kind {
                 ElementKind::Taskbar { ref style } if element.enabled => Some(style.clone()),
@@ -479,8 +561,8 @@ fn configured_property(
     names: &[&str],
 ) -> Option<String> {
     let element_id = element_id?;
-    profile
-        .elements_for_surface(desktop_id, screen_id)
+    let elements = profile.elements_for_surface(desktop_id, screen_id);
+    elements
         .iter()
         .find(|element| element.id == element_id)
         .and_then(|element| {

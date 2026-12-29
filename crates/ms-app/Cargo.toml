@@ -8,6 +8,7 @@ publish = false
 [dependencies]
 ms-core.workspace = true
 ms-platform-windows.workspace = true
+ms-renderer-windows.workspace = true
 ms-ui.workspace = true
 serde_json.workspace = true
 serde.workspace = true

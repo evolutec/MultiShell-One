@@ -7,6 +7,7 @@ members = [
   "crates/ms-renderer-windows",
   "crates/ms-app",
   "crates/ms-test-fixtures",
+  "crates/ms-contract-tests",
 ]
 
 [workspace.package]
@@ -23,4 +24,7 @@ tracing = "0.1"
 redb = "2"
 ms-core = { path = "crates/ms-core" }
 ms-platform-windows = { path = "crates/ms-platform-windows" }
+ms-renderer-windows = { path = "crates/ms-renderer-windows" }
 ms-ui = { path = "crates/ms-ui" }
+ms-contract-tests = { path = "crates/ms-contract-tests" }
+ms-test-fixtures = { path = "crates/ms-test-fixtures" }

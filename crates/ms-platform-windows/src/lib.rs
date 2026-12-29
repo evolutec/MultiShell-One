@@ -1,6 +1,13 @@
 //! Adaptateurs Windows en lecture seule.
 //! Les mutations du shell seront ajoutées derrière des ports distincts.
 
+mod taskbar_icons;
+
+pub use taskbar_icons::{
+    NativeTaskbarIcon, OwnedIcon, activate_or_launch_taskbar_icon, discover_native_taskbar_icons,
+    taskbar_icon_signature, toggle_window_minimize_restore,
+};
+
 use ms_core::SupportStatus;
 use ms_core::{
     ApplyOperation, Element, Profile, Rect, Screen, Snapshot, TaskbarStyle, VirtualDesktopSnapshot,
@@ -64,7 +71,7 @@ impl ShellApplyProvider for WindowsShellApplyProvider {
         match operation {
             ApplyOperation::SetWallpaper { .. } => {
                 let previous = read_current_wallpaper()?;
-                let path = wallpaper_path(element)?;
+                let path = wallpaper_path(&element)?;
                 set_wallpaper(&path)?;
                 self.previous_wallpaper = Some(previous);
                 Ok(())
@@ -416,6 +423,16 @@ pub fn plan_taskbar_layers(
     let mut left = 12u32;
     let mut right = layout.visual.width.saturating_sub(12);
     let height = layout.visual.height.saturating_sub(10).max(1);
+    layers.push(TaskbarLayer {
+        kind: TaskbarLayerKind::Customization,
+        bounds: Rect {
+            x: layout.visual.x + left as i32,
+            y: layout.visual.y + 5,
+            width: 96,
+            height,
+        },
+    });
+    left = left.saturating_add(104);
     for element in elements.iter().filter(|element| element.enabled) {
         let (kind, width) = match &element.kind {
             ms_core::ElementKind::StartPanel => (TaskbarLayerKind::Start, 64),
@@ -426,14 +443,18 @@ pub fn plan_taskbar_layers(
             _ => continue,
         };
         let bounds = match kind {
-            TaskbarLayerKind::NotificationArea | TaskbarLayerKind::ControlCenter => {
+            TaskbarLayerKind::Pill
+            | TaskbarLayerKind::NotificationArea
+            | TaskbarLayerKind::ControlCenter => {
                 right = right.saturating_sub(width);
-                Rect {
+                let rect = Rect {
                     x: layout.visual.x + right as i32,
                     y: layout.visual.y + 5,
                     width,
                     height,
-                }
+                };
+                right = right.saturating_sub(8);
+                rect
             }
             _ => {
                 let bounds = Rect {
@@ -576,13 +597,17 @@ pub enum AppBarWindowEvent {
     WorkAreaChanged,
     StartRequested,
     PinnedAppRequested,
+    NativeIconRequested(usize),
     PillsRequested,
     NotificationAreaRequested,
     ControlCenterRequested,
+    CustomizationRequested,
 }
 
 #[cfg(windows)]
 const TASKBAR_ACTION_MESSAGE: u32 = 0x8002;
+#[cfg(windows)]
+const TASKBAR_ICON_MESSAGE: u32 = 0x8003;
 
 #[cfg(windows)]
 pub struct AppBarWindowHost {
@@ -596,6 +621,7 @@ pub struct AppBarWindowHost {
 #[cfg(windows)]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum TaskbarLayerKind {
+    Customization,
     Start,
     PinnedApp,
     Pill,
@@ -612,11 +638,34 @@ pub struct TaskbarLayer {
 
 #[cfg(windows)]
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TaskbarIconSlot {
+    pub index: usize,
+    pub bounds: Rect,
+}
+
+#[cfg(windows)]
+#[derive(Clone, Debug)]
 pub struct TaskbarVisualState {
     pub style: TaskbarStyle,
     pub layout: TaskbarLayout,
     pub layers: Vec<TaskbarLayer>,
+    pub icons: Vec<NativeTaskbarIcon>,
+    pub icon_slots: Vec<TaskbarIconSlot>,
 }
+
+#[cfg(windows)]
+impl PartialEq for TaskbarVisualState {
+    fn eq(&self, other: &Self) -> bool {
+        self.style == other.style
+            && self.layout == other.layout
+            && self.layers == other.layers
+            && self.icons == other.icons
+            && self.icon_slots == other.icon_slots
+    }
+}
+
+#[cfg(windows)]
+impl Eq for TaskbarVisualState {}
 
 #[cfg(windows)]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -662,10 +711,26 @@ unsafe extern "system" fn taskbar_wnd_proc(
     if message == WM_LBUTTONDOWN {
         let state = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const TaskbarVisualState;
         if !state.is_null() {
+            let state_ref = unsafe { &*state };
             let packed = lparam.0 as u32;
             let x = i16::from_ne_bytes((packed as u16).to_ne_bytes()) as i32;
             let y = i16::from_ne_bytes(((packed >> 16) as u16).to_ne_bytes()) as i32;
-            if let Some(action) = unsafe { hit_test_taskbar(&*state, x, y) } {
+            let screen_x = x + state_ref.layout.visual.x;
+            let screen_y = y + state_ref.layout.visual.y;
+            if let Some(slot) = state_ref
+                .icon_slots
+                .iter()
+                .find(|slot| slot.bounds.contains(screen_x, screen_y))
+            {
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(hwnd),
+                        TASKBAR_ICON_MESSAGE,
+                        windows::Win32::Foundation::WPARAM(slot.index),
+                        windows::Win32::Foundation::LPARAM(0),
+                    );
+                }
+            } else if let Some(action) = hit_test_taskbar(state_ref, x, y) {
                 unsafe {
                     let _ = PostMessageW(
                         Some(hwnd),
@@ -689,6 +754,7 @@ enum TaskbarAction {
     Pills = 3,
     NotificationArea = 4,
     ControlCenter = 5,
+    Customization = 6,
 }
 
 #[cfg(windows)]
@@ -708,15 +774,58 @@ fn hit_test_taskbar(state: &TaskbarVisualState, x: i32, y: i32) -> Option<Taskba
             TaskbarLayerKind::Pill => TaskbarAction::Pills,
             TaskbarLayerKind::NotificationArea => TaskbarAction::NotificationArea,
             TaskbarLayerKind::ControlCenter => TaskbarAction::ControlCenter,
+            TaskbarLayerKind::Customization => TaskbarAction::Customization,
         })
+}
+
+#[cfg(windows)]
+fn compute_icon_slots(
+    layout: TaskbarLayout,
+    layers: &[TaskbarLayer],
+    icons: &[NativeTaskbarIcon],
+) -> Vec<TaskbarIconSlot> {
+    if icons.is_empty() {
+        return Vec::new();
+    }
+    let Some(apps_layer) = layers
+        .iter()
+        .find(|layer| matches!(layer.kind, TaskbarLayerKind::PinnedApp))
+    else {
+        return Vec::new();
+    };
+    let start_x = apps_layer.bounds.x;
+    let right_limit = layers
+        .iter()
+        .filter(|layer| layer.bounds.x > start_x)
+        .map(|layer| layer.bounds.x)
+        .min()
+        .unwrap_or(layout.visual.x + layout.visual.width as i32 - 12);
+    let slot_width: i32 = 40;
+    let slot_gap: i32 = 4;
+    let available = (right_limit - start_x).max(0);
+    let max_slots = ((available + slot_gap) / (slot_width + slot_gap)).max(0) as usize;
+    let count = icons.len().min(max_slots);
+    (0..count)
+        .map(|index| TaskbarIconSlot {
+            index,
+            bounds: Rect {
+                x: start_x + index as i32 * (slot_width + slot_gap),
+                y: apps_layer.bounds.y,
+                width: slot_width as u32,
+                height: apps_layer.bounds.height,
+            },
+        })
+        .collect()
 }
 
 #[cfg(windows)]
 unsafe fn paint_taskbar_hdc(hdc: windows::Win32::Graphics::Gdi::HDC, state: &TaskbarVisualState) {
     use windows::Win32::Foundation::{COLORREF, RECT};
     use windows::Win32::Graphics::Gdi::{
-        CreateSolidBrush, DeleteObject, FillRect, HGDIOBJ, RoundRect,
+        CreatePen, CreateSolidBrush, DT_CENTER, DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawTextW,
+        FillRect, HGDIOBJ, PS_SOLID, RoundRect, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
     };
+    use windows::Win32::UI::WindowsAndMessaging::{DI_NORMAL, DrawIconEx};
     let rect = RECT {
         left: 0,
         top: 0,
@@ -741,23 +850,203 @@ unsafe fn paint_taskbar_hdc(hdc: windows::Win32::Graphics::Gdi::HDC, state: &Tas
     }
     unsafe {
         let _ = DeleteObject(HGDIOBJ(brush.0));
+        let _ = SetBkMode(hdc, TRANSPARENT);
+        let _ = SetTextColor(hdc, COLORREF(0x00ffffff));
     }
+    let has_native_icons = !state.icon_slots.is_empty();
     for layer in &state.layers {
+        if matches!(layer.kind, TaskbarLayerKind::PinnedApp) && has_native_icons {
+            continue;
+        }
         let color = match layer.kind {
             TaskbarLayerKind::Start => COLORREF(0x00604a32),
             TaskbarLayerKind::PinnedApp => COLORREF(0x00483f35),
             TaskbarLayerKind::Pill => COLORREF(0x00564d68),
             TaskbarLayerKind::NotificationArea => COLORREF(0x003c5147),
             TaskbarLayerKind::ControlCenter => COLORREF(0x004b5967),
+            TaskbarLayerKind::Customization => COLORREF(0x006a5033),
         };
         let layer_brush = unsafe { CreateSolidBrush(color) };
+        let layer_pen = unsafe { CreatePen(PS_SOLID, 1, color) };
         let left = layer.bounds.x - state.layout.visual.x;
         let top = layer.bounds.y - state.layout.visual.y;
         let right = left + layer.bounds.width as i32;
         let bottom = top + layer.bounds.height as i32;
+        let previous_brush = unsafe { SelectObject(hdc, HGDIOBJ(layer_brush.0)) };
+        let previous_pen = unsafe { SelectObject(hdc, HGDIOBJ(layer_pen.0)) };
         unsafe {
             let _ = RoundRect(hdc, left, top, right, bottom, 12, 12);
+            let _ = SelectObject(hdc, previous_pen);
+            let _ = SelectObject(hdc, previous_brush);
             let _ = DeleteObject(HGDIOBJ(layer_brush.0));
+            let _ = DeleteObject(HGDIOBJ(layer_pen.0));
+        }
+        if matches!(layer.kind, TaskbarLayerKind::Start) {
+            // Icône Windows 11 (grille 2×2 de quatre tuiles bleues centrées).
+            let cx = left + (layer.bounds.width as i32) / 2;
+            let cy = top + (layer.bounds.height as i32) / 2;
+            let tile = 7;
+            let gap = 2;
+            let win_blue = COLORREF(0x00ef_a4_00); // #00A4EF en BGR
+            let tile_brush = unsafe { CreateSolidBrush(win_blue) };
+            let tiles = [
+                RECT {
+                    left: cx - tile - gap / 2,
+                    top: cy - tile - gap / 2,
+                    right: cx - gap / 2,
+                    bottom: cy - gap / 2,
+                },
+                RECT {
+                    left: cx + gap / 2,
+                    top: cy - tile - gap / 2,
+                    right: cx + tile + gap / 2,
+                    bottom: cy - gap / 2,
+                },
+                RECT {
+                    left: cx - tile - gap / 2,
+                    top: cy + gap / 2,
+                    right: cx - gap / 2,
+                    bottom: cy + tile + gap / 2,
+                },
+                RECT {
+                    left: cx + gap / 2,
+                    top: cy + gap / 2,
+                    right: cx + tile + gap / 2,
+                    bottom: cy + tile + gap / 2,
+                },
+            ];
+            for tile_rect in &tiles {
+                unsafe {
+                    let _ = FillRect(hdc, tile_rect, tile_brush);
+                }
+            }
+            unsafe {
+                let _ = DeleteObject(HGDIOBJ(tile_brush.0));
+            }
+        } else {
+            let text = match layer.kind {
+                TaskbarLayerKind::Customization => Some("Config"),
+                TaskbarLayerKind::Pill => Some("Pills"),
+                TaskbarLayerKind::NotificationArea => Some("Tray"),
+                TaskbarLayerKind::ControlCenter => Some("CC"),
+                TaskbarLayerKind::Start | TaskbarLayerKind::PinnedApp => None,
+            };
+            if let Some(text) = text {
+                let mut label: Vec<u16> = text.encode_utf16().collect();
+                let mut label_bounds = RECT {
+                    left,
+                    top,
+                    right,
+                    bottom,
+                };
+                unsafe {
+                    let _ = DrawTextW(
+                        hdc,
+                        &mut label,
+                        &mut label_bounds,
+                        DT_CENTER | DT_SINGLELINE | DT_VCENTER,
+                    );
+                }
+            }
+        }
+    }
+
+    for slot in &state.icon_slots {
+        let Some(entry) = state.icons.get(slot.index) else {
+            continue;
+        };
+        let left = slot.bounds.x - state.layout.visual.x;
+        let top = slot.bounds.y - state.layout.visual.y;
+        let right = left + slot.bounds.width as i32;
+        let bottom = top + slot.bounds.height as i32;
+
+        let bg_color = if entry.active {
+            COLORREF(0x004a4744)
+        } else if entry.running {
+            COLORREF(0x0033312f)
+        } else {
+            COLORREF(0x002b2927)
+        };
+        let slot_brush = unsafe { CreateSolidBrush(bg_color) };
+        let border_color = if entry.active {
+            COLORREF(0x0078726c)
+        } else {
+            bg_color
+        };
+        let slot_pen = unsafe { CreatePen(PS_SOLID, 1, border_color) };
+        let prev_brush = unsafe { SelectObject(hdc, HGDIOBJ(slot_brush.0)) };
+        let prev_pen = unsafe { SelectObject(hdc, HGDIOBJ(slot_pen.0)) };
+        unsafe {
+            let _ = RoundRect(hdc, left, top, right, bottom, 10, 10);
+            let _ = SelectObject(hdc, prev_pen);
+            let _ = SelectObject(hdc, prev_brush);
+            let _ = DeleteObject(HGDIOBJ(slot_brush.0));
+            let _ = DeleteObject(HGDIOBJ(slot_pen.0));
+        }
+
+        let icon_size = (slot.bounds.height as i32 - 12).clamp(16, 28);
+        let icon_x = left + (slot.bounds.width as i32 - icon_size) / 2;
+        let icon_y = top + (slot.bounds.height as i32 - icon_size) / 2 - 1;
+        if let Some(icon) = entry.icon.as_ref() {
+            unsafe {
+                let _ = DrawIconEx(
+                    hdc,
+                    icon_x,
+                    icon_y,
+                    icon.as_hicon(),
+                    icon_size,
+                    icon_size,
+                    0,
+                    None,
+                    DI_NORMAL,
+                );
+            }
+        } else {
+            let fallback: Vec<u16> = entry
+                .label
+                .chars()
+                .next()
+                .unwrap_or('?')
+                .to_uppercase()
+                .collect::<String>()
+                .encode_utf16()
+                .collect();
+            let mut label_bounds = RECT {
+                left,
+                top,
+                right,
+                bottom,
+            };
+            let mut fallback = fallback;
+            unsafe {
+                let _ = DrawTextW(
+                    hdc,
+                    &mut fallback,
+                    &mut label_bounds,
+                    DT_CENTER | DT_SINGLELINE | DT_VCENTER,
+                );
+            }
+        }
+
+        if entry.running {
+            let indicator_width = if entry.active { 16 } else { 8 };
+            let ind_left = left + (slot.bounds.width as i32 - indicator_width) / 2;
+            let ind_rect = RECT {
+                left: ind_left,
+                top: bottom - 4,
+                right: ind_left + indicator_width,
+                bottom: bottom - 1,
+            };
+            let ind_color = if entry.active {
+                COLORREF(0x00ffcf7a)
+            } else {
+                COLORREF(0x00a8a29e)
+            };
+            let ind_brush = unsafe { CreateSolidBrush(ind_color) };
+            unsafe {
+                let _ = FillRect(hdc, &ind_rect, ind_brush);
+                let _ = DeleteObject(HGDIOBJ(ind_brush.0));
+            }
         }
     }
 }
@@ -767,8 +1056,10 @@ impl AppBarWindowHost {
     pub fn create() -> Result<Self, PlatformError> {
         use windows::Win32::Foundation::HINSTANCE;
         use windows::Win32::Graphics::Gdi::HBRUSH;
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
         use windows::Win32::UI::WindowsAndMessaging::{
-            CreateWindowExW, RegisterClassW, WINDOW_EX_STYLE, WNDCLASSW, WS_POPUP,
+            CreateWindowExW, RegisterClassW, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+            WS_EX_TOPMOST, WS_POPUP,
         };
         use windows::core::PCWSTR;
         let class = [
@@ -802,9 +1093,14 @@ impl AppBarWindowHost {
             b'l' as u16,
             0,
         ];
+        let hinstance = unsafe {
+            GetModuleHandleW(None)
+                .map(|module| HINSTANCE(module.0))
+                .unwrap_or_default()
+        };
         let window_class = WNDCLASSW {
             lpfnWndProc: Some(taskbar_wnd_proc),
-            hInstance: HINSTANCE::default(),
+            hInstance: hinstance,
             hbrBackground: HBRUSH::default(),
             lpszClassName: PCWSTR(class.as_ptr()),
             ..Default::default()
@@ -814,7 +1110,7 @@ impl AppBarWindowHost {
         }
         let hwnd = unsafe {
             CreateWindowExW(
-                WINDOW_EX_STYLE(0),
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
                 PCWSTR(class.as_ptr()),
                 PCWSTR(title.as_ptr()),
                 WS_POPUP,
@@ -824,7 +1120,7 @@ impl AppBarWindowHost {
                 1,
                 None,
                 None,
-                None,
+                Some(hinstance),
                 None,
             )
         }
@@ -873,12 +1169,12 @@ impl AppBarWindowHost {
 
     pub fn render_visual_rect(&self, visual: Rect) -> Result<(), PlatformError> {
         use windows::Win32::UI::WindowsAndMessaging::{
-            HWND_TOP, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowPos,
+            HWND_TOPMOST, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowPos,
         };
         let ok = unsafe {
             SetWindowPos(
                 self.hwnd,
-                Some(HWND_TOP),
+                Some(HWND_TOPMOST),
                 visual.x,
                 visual.y,
                 visual.width as i32,
@@ -898,7 +1194,7 @@ impl AppBarWindowHost {
         style: TaskbarStyle,
         layout: TaskbarLayout,
     ) -> Result<(), PlatformError> {
-        self.render_taskbar_layers(style, layout, Vec::new())
+        self.render_taskbar_layers_with_icons(style, layout, Vec::new(), Vec::new())
     }
 
     pub fn render_taskbar_layers(
@@ -907,66 +1203,37 @@ impl AppBarWindowHost {
         layout: TaskbarLayout,
         layers: Vec<TaskbarLayer>,
     ) -> Result<(), PlatformError> {
-        use windows::Win32::Foundation::{COLORREF, RECT};
-        use windows::Win32::Graphics::Gdi::{
-            CreateSolidBrush, DeleteObject, FillRect, GetDC, HGDIOBJ, ReleaseDC, RoundRect,
-        };
+        self.render_taskbar_layers_with_icons(style, layout, layers, Vec::new())
+    }
+
+    pub fn render_taskbar_layers_with_icons(
+        &mut self,
+        style: TaskbarStyle,
+        layout: TaskbarLayout,
+        layers: Vec<TaskbarLayer>,
+        icons: Vec<NativeTaskbarIcon>,
+    ) -> Result<(), PlatformError> {
         use windows::Win32::Graphics::Gdi::{InvalidateRect, UpdateWindow};
-        let hdc = unsafe { GetDC(Some(self.hwnd)) };
-        if hdc.is_invalid() {
-            return Err(PlatformError::Win32(0));
-        }
-        let width = layout.visual.width as i32;
-        let height = layout.visual.height as i32;
-        let mut rect = RECT {
-            left: 0,
-            top: 0,
-            right: width,
-            bottom: height,
-        };
-        let brush = unsafe { CreateSolidBrush(COLORREF(0x00232220)) };
-        let painted = if matches!(style, TaskbarStyle::FullWidth | TaskbarStyle::Classic) {
-            (unsafe { FillRect(hdc, &rect, brush) }) != 0
-        } else {
-            unsafe {
-                RoundRect(
-                    hdc,
-                    0,
-                    0,
-                    width,
-                    height,
-                    layout.corner_radius as i32 * 2,
-                    layout.corner_radius as i32 * 2,
-                )
-                .as_bool()
-            }
-        };
-        unsafe {
-            let _ = DeleteObject(HGDIOBJ(brush.0));
-            let _ = ReleaseDC(Some(self.hwnd), hdc);
-        }
-        if !painted {
-            return Err(PlatformError::Win32(0));
-        }
+        use windows::Win32::UI::WindowsAndMessaging::{GWLP_USERDATA, SetWindowLongPtrW};
+
         apply_taskbar_region(self.hwnd, &style, layout.visual)?;
-        unsafe {
-            let _ = InvalidateRect(Some(self.hwnd), Some(&mut rect), false);
-            let _ = UpdateWindow(self.hwnd);
-        }
+        let icon_slots = compute_icon_slots(layout, &layers, &icons);
         let visual = Box::new(TaskbarVisualState {
             style,
             layout,
             layers,
+            icons,
+            icon_slots,
         });
-        self.previous_rendered = self.rendered.replace(visual);
-        if let Some(rendered) = self.rendered.as_deref() {
-            use windows::Win32::UI::WindowsAndMessaging::{GWLP_USERDATA, SetWindowLongPtrW};
-            unsafe {
-                SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, rendered as *const _ as isize);
-            }
-        }
         unsafe {
-            use windows::Win32::Graphics::Gdi::{InvalidateRect, UpdateWindow};
+            SetWindowLongPtrW(
+                self.hwnd,
+                GWLP_USERDATA,
+                visual.as_ref() as *const _ as isize,
+            );
+        }
+        self.previous_rendered = self.rendered.replace(visual);
+        unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, false);
             let _ = UpdateWindow(self.hwnd);
         }
@@ -1011,8 +1278,11 @@ impl AppBarWindowHost {
                     3 => events.push(AppBarWindowEvent::PillsRequested),
                     4 => events.push(AppBarWindowEvent::NotificationAreaRequested),
                     5 => events.push(AppBarWindowEvent::ControlCenterRequested),
+                    6 => events.push(AppBarWindowEvent::CustomizationRequested),
                     _ => {}
                 }
+            } else if message.message == TASKBAR_ICON_MESSAGE {
+                events.push(AppBarWindowEvent::NativeIconRequested(message.wParam.0));
             } else if message.message == WM_DISPLAYCHANGE {
                 events.push(AppBarWindowEvent::DisplayChanged);
             } else if message.message == WM_SETTINGCHANGE {
@@ -1574,18 +1844,29 @@ impl SurfaceAppBarController {
 impl Drop for AppBarWindowHost {
     fn drop(&mut self) {
         let _ = self.remove_appbar();
-        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(self.hwnd) };
+        unsafe {
+            windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(
+                self.hwnd,
+                windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
+                0,
+            );
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(self.hwnd);
+        }
     }
 }
 
-fn operation_element<'a>(profile: &'a Profile, operation: &ApplyOperation) -> Option<&'a Element> {
-    let elements = operation
-        .surface_target()
-        .map(|(desktop_id, screen_id)| profile.elements_for_surface(desktop_id, screen_id))
-        .unwrap_or(profile.elements.as_slice());
-    elements
-        .iter()
-        .find(|element| element.id == operation.element_id())
+fn operation_element(profile: &Profile, operation: &ApplyOperation) -> Option<Element> {
+    match operation.surface_target() {
+        Some((desktop_id, screen_id)) => profile
+            .elements_for_surface(desktop_id, screen_id)
+            .into_iter()
+            .find(|element| element.id == operation.element_id()),
+        None => profile
+            .elements
+            .iter()
+            .find(|element| element.id == operation.element_id())
+            .cloned(),
+    }
 }
 
 fn wallpaper_path(element: &Element) -> Result<String, PlatformError> {
@@ -1628,6 +1909,16 @@ fn read_current_wallpaper() -> Result<String, PlatformError> {
 
 #[cfg(not(windows))]
 fn read_current_wallpaper() -> Result<String, PlatformError> {
+    Err(PlatformError::UnsupportedHost)
+}
+
+#[cfg(windows)]
+pub fn apply_wallpaper(path: &str) -> Result<(), PlatformError> {
+    set_wallpaper(path)
+}
+
+#[cfg(not(windows))]
+pub fn apply_wallpaper(_path: &str) -> Result<(), PlatformError> {
     Err(PlatformError::UnsupportedHost)
 }
 
@@ -1692,7 +1983,7 @@ pub const fn select_virtual_desktop_backend(build: WindowsBuild) -> VirtualDeskt
         17763..=19045 => VirtualDesktopBackend::Windows10_17763,
         22000 => VirtualDesktopBackend::Windows11_22000,
         22621 => VirtualDesktopBackend::Windows11_22621,
-        26100 => VirtualDesktopBackend::Windows11_26100_2605,
+        26100.. => VirtualDesktopBackend::Windows11_26100_2605,
         _ => VirtualDesktopBackend::Unsupported,
     }
 }
@@ -1811,7 +2102,10 @@ fn discover_snapshot() -> Result<Snapshot, PlatformError> {
         let error = unsafe { windows::Win32::Foundation::GetLastError().0 };
         return Err(PlatformError::Win32(error));
     }
-    let virtual_desktops = WindowsVirtualDesktopProvider.snapshot()?;
+    let virtual_desktops = match WindowsVirtualDesktopProvider.snapshot() {
+        Ok(desktops) => desktops,
+        Err(error) => VirtualDesktopSnapshot::unsupported_with_diagnostic(error.to_string()),
+    };
     let monitor_enumeration = !screens.is_empty();
     let screen_dpi = monitor_enumeration && screens.iter().all(|screen: &Screen| screen.dpi > 0);
     let virtual_desktop_enumeration = virtual_desktops.status == SupportStatus::Available;
@@ -1827,6 +2121,8 @@ fn discover_snapshot() -> Result<Snapshot, PlatformError> {
             current_virtual_desktop,
             ..ms_core::Capabilities::default()
         },
+        observed_elements: Vec::new(),
+        observed_elements_complete: false,
     })
 }
 
@@ -1860,6 +2156,10 @@ fn discover_virtual_desktops() -> Result<VirtualDesktopSnapshot, PlatformError> 
 fn discover_with_winvd(
     backend: VirtualDesktopBackend,
 ) -> Result<VirtualDesktopSnapshot, PlatformError> {
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    }
     let desktops = winvd::get_desktops()
         .map_err(|error| PlatformError::VirtualDesktop(format!("{error:?}")))?;
     if desktops.is_empty() {
@@ -1969,12 +2269,12 @@ fn discover_snapshot() -> Result<Snapshot, PlatformError> {
 #[cfg(test)]
 mod tests {
     use super::{
-        AppBarEdge, FlyoutContent, FlyoutInteractionEvent, VirtualDesktopBackend,
-        VirtualDesktopProvider, WindowsBuild, WindowsVirtualDesktopProvider,
-        control_center_content, plan_appbar_reservation, plan_taskbar_layout, screen_from_geometry,
-        select_virtual_desktop_backend, tray_content, validated_virtual_desktop_status,
+        AppBarEdge, FlyoutContent, FlyoutInteractionEvent, TaskbarLayerKind, VirtualDesktopBackend,
+        WindowsBuild, control_center_content, plan_appbar_reservation, plan_taskbar_layers,
+        plan_taskbar_layout, screen_from_geometry, select_virtual_desktop_backend, tray_content,
+        validated_virtual_desktop_status,
     };
-    use ms_core::{Id, SupportStatus, TaskbarStyle};
+    use ms_core::{Id, Profile, SupportStatus, SurfaceConfig, TaskbarStyle, VirtualDesktop};
 
     #[test]
     fn preserves_negative_virtual_desktop_coordinates() {
@@ -2034,6 +2334,42 @@ mod tests {
         assert!(!pill.notched);
         assert!(notched.notched);
         assert_eq!(notched.reservation, pill.reservation);
+    }
+
+    #[test]
+    fn taskbar_layers_always_include_a_customization_button() {
+        let screen = screen_from_geometry(
+            3,
+            "fixture://DISPLAY1".into(),
+            "Primary".into(),
+            (0, 0, 1920, 1080),
+            (0, 0, 1920, 1040),
+            96,
+            true,
+        );
+        let desktop_id = Id::from_u128(4);
+        let profile = Profile {
+            id: Id::from_u128(5),
+            name: "Test".into(),
+            desktops: vec![VirtualDesktop {
+                id: desktop_id,
+                name: "Desktop 1".into(),
+                ordinal: 0,
+            }],
+            screens: vec![screen.clone()],
+            elements: vec![],
+            surfaces: vec![SurfaceConfig {
+                desktop_id,
+                screen_id: screen.id,
+                elements: vec![],
+            }],
+        };
+        let layout = plan_taskbar_layout(&screen, TaskbarStyle::FullWidth);
+
+        let layers = plan_taskbar_layers(&profile, desktop_id, screen.id, layout);
+
+        assert_eq!(layers[0].kind, TaskbarLayerKind::Customization);
+        assert_eq!(layers[0].bounds.width, 96);
     }
 
     #[test]

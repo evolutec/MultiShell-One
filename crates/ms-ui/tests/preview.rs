@@ -221,6 +221,8 @@ fn desktop_preview_preserves_two_screen_geometry_and_routes_hits() {
             monitor_enumeration: true,
             ..Capabilities::default()
         },
+        observed_elements: Vec::new(),
+        observed_elements_complete: false,
     };
     let mut preview = PreviewModel::default();
     let scene = preview
@@ -298,4 +300,24 @@ fn desktop_preview_preserves_two_screen_geometry_and_routes_hits() {
         .expect("ouverture de la configuration taskbar");
     assert_eq!(navigation.section, SettingsSection::Taskbar);
     assert_eq!(navigation.selection.element_id, Some(Id::from_u128(55)));
+
+    let widget = scene
+        .elements
+        .iter()
+        .find(|element| element.kind == PreviewVisualKind::Widgets)
+        .expect("zone widget sans élément configuré");
+    let mut widget_model = PreviewModel::default();
+    widget_model
+        .activate_visual(&profile, &scene, widget.bounds.x + 1, widget.bounds.y + 1)
+        .expect("sélection de la zone widget");
+    let widget_scene = widget_model.render_scene(&profile, &scene);
+    let halos: Vec<_> = widget_scene
+        .commands
+        .iter()
+        .filter_map(|command| match command {
+            PreviewDrawCommand::SelectionHalo { screen_id, bounds } => Some((*screen_id, *bounds)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(halos, vec![(widget.screen_id, widget.bounds)]);
 }
