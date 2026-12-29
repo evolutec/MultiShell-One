@@ -61,12 +61,13 @@ pub enum PreviewVisualKind {
     Clock,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreviewVisualElement {
     pub screen_id: Id,
     pub kind: PreviewVisualKind,
     pub bounds: Rect,
     pub configured_element_id: Option<Id>,
+    pub taskbar_style: Option<TaskbarStyle>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -178,24 +179,25 @@ impl PreviewModel {
                     .map(|element| element.id)
             };
             let bounds = frame.canvas_bounds;
-            let taskbar_height = (bounds.height / 10).max(24);
+            let taskbar_height = (bounds.height / 10).max(24).min(bounds.height.max(1));
+            let taskbar_width = (bounds.width * 3 / 5).max(1).min(bounds.width.max(1));
             let taskbar = Rect {
                 x: bounds.x + bounds.width as i32 / 5,
                 y: bounds.y + bounds.height as i32 - taskbar_height as i32,
-                width: bounds.width * 3 / 5,
+                width: taskbar_width,
                 height: taskbar_height,
             };
             let pill = Rect {
                 x: taskbar.x + taskbar.width as i32 / 3,
                 y: taskbar.y + 4,
-                width: taskbar.width / 3,
-                height: taskbar.height.saturating_sub(8),
+                width: (taskbar.width / 3).max(1),
+                height: taskbar.height.saturating_sub(8).max(1),
             };
             let notification = Rect {
                 x: taskbar.x + taskbar.width as i32 - taskbar.width as i32 / 4,
                 y: taskbar.y + 4,
-                width: taskbar.width / 4,
-                height: taskbar.height.saturating_sub(8),
+                width: (taskbar.width / 4).max(1),
+                height: taskbar.height.saturating_sub(8).max(1),
             };
             elements.extend([
                 PreviewVisualElement {
@@ -203,6 +205,7 @@ impl PreviewModel {
                     kind: PreviewVisualKind::Wallpaper,
                     bounds,
                     configured_element_id: find_id(|kind| matches!(kind, ElementKind::Wallpaper)),
+                    taskbar_style: None,
                 },
                 PreviewVisualElement {
                     screen_id: frame.screen_id,
@@ -210,10 +213,11 @@ impl PreviewModel {
                     bounds: Rect {
                         x: bounds.x + 16,
                         y: taskbar.y + 4,
-                        width: 28,
-                        height: taskbar.height.saturating_sub(8),
+                        width: 28.min(bounds.width.max(1)),
+                        height: taskbar.height.saturating_sub(8).max(1),
                     },
                     configured_element_id: find_id(|kind| matches!(kind, ElementKind::StartPanel)),
+                    taskbar_style: None,
                 },
                 PreviewVisualElement {
                     screen_id: frame.screen_id,
@@ -221,10 +225,11 @@ impl PreviewModel {
                     bounds: Rect {
                         x: taskbar.x + 12,
                         y: taskbar.y + 4,
-                        width: taskbar.width / 4,
-                        height: taskbar.height.saturating_sub(8),
+                        width: (taskbar.width / 4).max(1),
+                        height: taskbar.height.saturating_sub(8).max(1),
                     },
                     configured_element_id: find_id(|kind| matches!(kind, ElementKind::PluginApp)),
+                    taskbar_style: None,
                 },
                 PreviewVisualElement {
                     screen_id: frame.screen_id,
@@ -233,12 +238,23 @@ impl PreviewModel {
                     configured_element_id: find_id(|kind| {
                         matches!(kind, ElementKind::Taskbar { .. })
                     }),
+                    taskbar_style: surface_elements.iter().find_map(|element| {
+                        if element.enabled {
+                            match &element.kind {
+                                ElementKind::Taskbar { style } => Some(style.clone()),
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        }
+                    }),
                 },
                 PreviewVisualElement {
                     screen_id: frame.screen_id,
                     kind: PreviewVisualKind::Pills,
                     bounds: pill,
                     configured_element_id: find_id(|kind| matches!(kind, ElementKind::Pills)),
+                    taskbar_style: None,
                 },
                 PreviewVisualElement {
                     screen_id: frame.screen_id,
@@ -247,6 +263,7 @@ impl PreviewModel {
                     configured_element_id: find_id(|kind| {
                         matches!(kind, ElementKind::NotificationArea)
                     }),
+                    taskbar_style: None,
                 },
                 PreviewVisualElement {
                     screen_id: frame.screen_id,
@@ -254,10 +271,11 @@ impl PreviewModel {
                     bounds: Rect {
                         x: bounds.x + bounds.width as i32 - bounds.width as i32 / 3,
                         y: bounds.y + 16,
-                        width: bounds.width / 3 - 24,
-                        height: bounds.height / 5,
+                        width: (bounds.width / 3).saturating_sub(24).max(1),
+                        height: (bounds.height / 5).max(1),
                     },
                     configured_element_id: None,
+                    taskbar_style: None,
                 },
                 PreviewVisualElement {
                     screen_id: frame.screen_id,
@@ -265,10 +283,11 @@ impl PreviewModel {
                     bounds: Rect {
                         x: notification.x + notification.width as i32 / 2,
                         y: notification.y,
-                        width: notification.width / 2,
-                        height: notification.height,
+                        width: (notification.width / 2).max(1),
+                        height: notification.height.max(1),
                     },
                     configured_element_id: None,
+                    taskbar_style: None,
                 },
             ]);
         }
@@ -330,7 +349,7 @@ impl PreviewModel {
             .iter()
             .rev()
             .find(|element| element.bounds.contains(x, y))
-            .copied()
+            .cloned()
     }
 }
 

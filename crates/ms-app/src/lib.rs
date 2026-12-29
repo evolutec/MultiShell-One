@@ -197,6 +197,13 @@ pub struct EmbeddedStateStore {
     path: PathBuf,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SurfaceRuntimeState {
+    pub brightness_percent: u8,
+    pub refresh_rate_hz: u32,
+    pub pinned_tray_indices: Vec<u32>,
+}
+
 impl EmbeddedStateStore {
     pub fn new(path: impl Into<PathBuf>) -> Self {
         Self { path: path.into() }
@@ -241,6 +248,41 @@ impl EmbeddedStateStore {
         self.read_payload(&format!("journal:{}", profile_id.value()))?
             .map(|payload| Ok(serde_json::from_slice(&payload)?))
             .transpose()
+    }
+
+    pub fn save_surface_state(
+        &self,
+        profile_id: ms_core::Id,
+        desktop_id: ms_core::Id,
+        screen_id: ms_core::Id,
+        state: &SurfaceRuntimeState,
+    ) -> Result<(), StorageError> {
+        let payload = serde_json::to_vec(state)?;
+        self.write_payload(
+            &format!(
+                "surface:{}:{}:{}",
+                profile_id.value(),
+                desktop_id.value(),
+                screen_id.value()
+            ),
+            &payload,
+        )
+    }
+
+    pub fn load_surface_state(
+        &self,
+        profile_id: ms_core::Id,
+        desktop_id: ms_core::Id,
+        screen_id: ms_core::Id,
+    ) -> Result<Option<SurfaceRuntimeState>, StorageError> {
+        self.read_payload(&format!(
+            "surface:{}:{}:{}",
+            profile_id.value(),
+            desktop_id.value(),
+            screen_id.value()
+        ))?
+        .map(|payload| Ok(serde_json::from_slice(&payload)?))
+        .transpose()
     }
 
     fn write_payload(&self, key: &str, payload: &[u8]) -> Result<(), StorageError> {
@@ -557,6 +599,25 @@ mod tests {
         let journal = ApplyJournal::from_plan(&plan);
         store.save_journal(&journal).unwrap();
         assert_eq!(store.load_journal(plan.profile_id).unwrap(), Some(journal));
+        let surface_state = SurfaceRuntimeState {
+            brightness_percent: 72,
+            refresh_rate_hz: 144,
+            pinned_tray_indices: vec![1, 4, 7],
+        };
+        store
+            .save_surface_state(
+                Id::from_u128(1),
+                Id::from_u128(2),
+                Id::from_u128(3),
+                &surface_state,
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .load_surface_state(Id::from_u128(1), Id::from_u128(2), Id::from_u128(3))
+                .unwrap(),
+            Some(surface_state)
+        );
         let _ = fs::remove_dir_all(root);
     }
 

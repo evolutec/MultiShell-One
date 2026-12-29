@@ -249,7 +249,7 @@ fn desktop_preview_preserves_two_screen_geometry_and_routes_hits() {
         .elements
         .iter()
         .find(|element| element.kind == PreviewVisualKind::Taskbar)
-        .copied()
+        .cloned()
         .expect("zone taskbar");
     assert_eq!(
         preview
