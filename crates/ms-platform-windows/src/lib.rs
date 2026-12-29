@@ -935,6 +935,133 @@ fn apply_taskbar_region(
 }
 
 #[cfg(windows)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FlyoutKind {
+    Start,
+    Pills,
+    NotificationArea,
+    ControlCenter,
+}
+
+#[cfg(windows)]
+pub struct FlyoutWindowHost {
+    hwnd: windows::Win32::Foundation::HWND,
+    kind: FlyoutKind,
+    visible: bool,
+    bounds: Option<Rect>,
+}
+
+#[cfg(windows)]
+impl FlyoutWindowHost {
+    pub fn create(kind: FlyoutKind) -> Result<Self, PlatformError> {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+        };
+        use windows::core::PCWSTR;
+        let class = [b'S' as u16, b'T' as u16, b'A' as u16, b'T' as u16, b'I' as u16, b'C' as u16, 0];
+        let title = [b'M' as u16, b'S' as u16, b'O' as u16, b' ' as u16, b'F' as u16, b'l' as u16, b'y' as u16, b'o' as u16, b'u' as u16, b't' as u16, 0];
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                PCWSTR(class.as_ptr()),
+                PCWSTR(title.as_ptr()),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .map_err(|error| PlatformError::Win32(error.code().0 as u32))?;
+        Ok(Self {
+            hwnd,
+            kind,
+            visible: false,
+            bounds: None,
+        })
+    }
+
+    pub fn hwnd(&self) -> windows::Win32::Foundation::HWND {
+        self.hwnd
+    }
+
+    pub fn kind(&self) -> FlyoutKind {
+        self.kind
+    }
+
+    pub fn is_visible(&self) -> bool {
+        self.visible
+    }
+
+    pub fn show_for_layout(&mut self, layout: TaskbarLayout) -> Result<Rect, PlatformError> {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SetWindowPos, HWND_TOP, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+        };
+        let (width, height) = match self.kind {
+            FlyoutKind::Start => (520, 620),
+            FlyoutKind::Pills => (420, 260),
+            FlyoutKind::NotificationArea => (420, 560),
+            FlyoutKind::ControlCenter => (360, 520),
+        };
+        let x = match self.kind {
+            FlyoutKind::Start => layout.visual.x + 16,
+            FlyoutKind::Pills => layout.visual.x + (layout.visual.width as i32 - width as i32) / 2,
+            FlyoutKind::NotificationArea => layout.visual.x + layout.visual.width as i32 - width as i32 - 12,
+            FlyoutKind::ControlCenter => layout.visual.x + layout.visual.width as i32 - width as i32 - 12,
+        };
+        let rect = Rect {
+            x,
+            y: layout.visual.y - height as i32 - 8,
+            width,
+            height,
+        };
+        unsafe {
+            SetWindowPos(
+                self.hwnd,
+                Some(HWND_TOP),
+                rect.x,
+                rect.y,
+                rect.width as i32,
+                rect.height as i32,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            )
+        }
+        .map_err(|error| PlatformError::Win32(error.code().0 as u32))?;
+        self.visible = true;
+        self.bounds = Some(rect);
+        Ok(rect)
+    }
+
+    pub fn hide(&mut self) {
+        use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
+        unsafe {
+            ShowWindow(self.hwnd, SW_HIDE);
+        }
+        self.visible = false;
+    }
+
+    pub fn dismiss_if_outside(&mut self, x: i32, y: i32) -> bool {
+        if self.visible && !self.bounds.is_some_and(|bounds| bounds.contains(x, y)) {
+            self.hide();
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for FlyoutWindowHost {
+    fn drop(&mut self) {
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(self.hwnd) };
+    }
+}
+
+#[cfg(windows)]
 impl SurfaceAppBarController {
     pub fn create(desktop_id: ms_core::Id, screen_id: ms_core::Id) -> Result<Self, PlatformError> {
         Ok(Self {
