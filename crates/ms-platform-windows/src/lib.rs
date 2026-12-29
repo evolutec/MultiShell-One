@@ -961,6 +961,35 @@ pub struct SurfaceFlyoutHosts {
 }
 
 #[cfg(windows)]
+unsafe extern "system" fn flyout_wnd_proc(
+    hwnd: windows::Win32::Foundation::HWND,
+    message: u32,
+    wparam: windows::Win32::Foundation::WPARAM,
+    lparam: windows::Win32::Foundation::LPARAM,
+) -> windows::Win32::Foundation::LRESULT {
+    use windows::Win32::Foundation::COLORREF;
+    use windows::Win32::Graphics::Gdi::{
+        BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, HGDIOBJ, PAINTSTRUCT,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{DefWindowProcW, WM_LBUTTONDOWN, WM_PAINT};
+    if message == WM_PAINT {
+        let mut paint = PAINTSTRUCT::default();
+        let hdc = unsafe { BeginPaint(hwnd, &mut paint) };
+        let brush = unsafe { CreateSolidBrush(COLORREF(0x002b2928)) };
+        unsafe {
+            let _ = FillRect(hdc, &paint.rcPaint, brush);
+            let _ = DeleteObject(HGDIOBJ(brush.0));
+            let _ = EndPaint(hwnd, &paint);
+        }
+        return windows::Win32::Foundation::LRESULT(0);
+    }
+    if message == WM_LBUTTONDOWN {
+        return windows::Win32::Foundation::LRESULT(0);
+    }
+    unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+}
+
+#[cfg(windows)]
 impl SurfaceFlyoutHosts {
     pub fn create() -> Result<Self, PlatformError> {
         Ok(Self {
@@ -1021,12 +1050,25 @@ impl SurfaceFlyoutHosts {
 #[cfg(windows)]
 impl FlyoutWindowHost {
     pub fn create(kind: FlyoutKind) -> Result<Self, PlatformError> {
+        use windows::Win32::Foundation::HINSTANCE;
+        use windows::Win32::Graphics::Gdi::HBRUSH;
         use windows::Win32::UI::WindowsAndMessaging::{
-            CreateWindowExW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+            CreateWindowExW, RegisterClassW, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+            WS_POPUP,
         };
         use windows::core::PCWSTR;
-        let class = [b'S' as u16, b'T' as u16, b'A' as u16, b'T' as u16, b'I' as u16, b'C' as u16, 0];
+        let class = [b'M' as u16, b'S' as u16, b'O' as u16, b'_' as u16, b'F' as u16, b'l' as u16, b'y' as u16, b'o' as u16, b'u' as u16, b't' as u16, 0];
         let title = [b'M' as u16, b'S' as u16, b'O' as u16, b' ' as u16, b'F' as u16, b'l' as u16, b'y' as u16, b'o' as u16, b'u' as u16, b't' as u16, 0];
+        let window_class = WNDCLASSW {
+            lpfnWndProc: Some(flyout_wnd_proc),
+            hInstance: HINSTANCE::default(),
+            hbrBackground: HBRUSH::default(),
+            lpszClassName: PCWSTR(class.as_ptr()),
+            ..Default::default()
+        };
+        unsafe {
+            let _ = RegisterClassW(&window_class);
+        }
         let hwnd = unsafe {
             CreateWindowExW(
                 WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,

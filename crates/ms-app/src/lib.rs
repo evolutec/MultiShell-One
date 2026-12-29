@@ -6,6 +6,8 @@ use ms_core::{
 use ms_platform_windows::ShellApplyProvider;
 #[cfg(windows)]
 use ms_platform_windows::AppBarWindowEvent;
+#[cfg(windows)]
+use ms_platform_windows::{FlyoutKind, SurfaceAppBarController};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -84,6 +86,34 @@ impl TaskbarInteractionController {
             panel,
             visible: false,
         })
+    }
+
+    pub fn apply_effect(
+        &mut self,
+        effect: TaskbarInteractionEffect,
+        surface: &mut SurfaceAppBarController,
+    ) -> Result<(), String> {
+        match effect {
+            TaskbarInteractionEffect::PanelVisibilityChanged { panel, visible } => {
+                let kind = match panel {
+                    TaskbarPanel::Start => FlyoutKind::Start,
+                    TaskbarPanel::Pills => FlyoutKind::Pills,
+                    TaskbarPanel::NotificationArea => FlyoutKind::NotificationArea,
+                    TaskbarPanel::ControlCenter => FlyoutKind::ControlCenter,
+                };
+                if visible {
+                    surface.show_flyout(kind).map_err(|error| error.to_string())?;
+                } else {
+                    surface.hide_flyout(kind);
+                }
+            }
+            TaskbarInteractionEffect::PinnedAppLaunchRequested { executable } => {
+                std::process::Command::new(executable)
+                    .spawn()
+                    .map_err(|error| format!("échec du lancement de l'application épinglée: {error}"))?;
+            }
+        }
+        Ok(())
     }
 }
 
