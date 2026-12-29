@@ -306,12 +306,60 @@ impl AppBarRegistration {
         self.registered = false;
         Ok(())
     }
+
+    pub fn reposition(&mut self, reservation: Rect) -> Result<(), PlatformError> {
+        if !self.registered {
+            return Err(PlatformError::MutationUnsupported(
+                "la fenêtre ne possède pas d’AppBar enregistrée".into(),
+            ));
+        }
+        use windows::Win32::Foundation::{LPARAM, RECT};
+        use windows::Win32::UI::Shell::{
+            ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_QUERYPOS, ABM_SETPOS, APPBARDATA,
+            SHAppBarMessage,
+        };
+        let mut data = APPBARDATA {
+            cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+            hWnd: self.hwnd,
+            uCallbackMessage: self.callback_message,
+            uEdge: match self.edge {
+                AppBarEdge::Left => ABE_LEFT,
+                AppBarEdge::Top => ABE_TOP,
+                AppBarEdge::Right => ABE_RIGHT,
+                AppBarEdge::Bottom => ABE_BOTTOM,
+            },
+            rc: RECT {
+                left: reservation.x,
+                top: reservation.y,
+                right: reservation.x + reservation.width as i32,
+                bottom: reservation.y + reservation.height as i32,
+            },
+            lParam: LPARAM(0),
+        };
+        if unsafe { SHAppBarMessage(ABM_QUERYPOS, &mut data) } == 0
+            || unsafe { SHAppBarMessage(ABM_SETPOS, &mut data) } == 0
+        {
+            return Err(PlatformError::Win32(0));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AppBarWindowEvent {
+    PositionChanged,
+    StateChanged,
+    WindowArrange,
+    DisplayChanged,
+    WorkAreaChanged,
 }
 
 #[cfg(windows)]
 pub struct AppBarWindowHost {
     hwnd: windows::Win32::Foundation::HWND,
     appbar: Option<AppBarRegistration>,
+    callback_message: Option<u32>,
 }
 
 #[cfg(windows)]
@@ -358,7 +406,11 @@ impl AppBarWindowHost {
             )
         }
         .map_err(|error| PlatformError::Win32(error.code().0 as u32))?;
-        Ok(Self { hwnd, appbar: None })
+        Ok(Self {
+            hwnd,
+            appbar: None,
+            callback_message: None,
+        })
     }
 
     pub fn hwnd(&self) -> windows::Win32::Foundation::HWND {
@@ -379,7 +431,54 @@ impl AppBarWindowHost {
         let mut appbar = AppBarRegistration::new(self.hwnd, edge, callback_message);
         appbar.register(reservation)?;
         self.appbar = Some(appbar);
+        self.callback_message = Some(callback_message);
         Ok(())
+    }
+
+    pub fn reposition(&mut self, reservation: Rect) -> Result<(), PlatformError> {
+        self.appbar
+            .as_mut()
+            .ok_or_else(|| {
+                PlatformError::MutationUnsupported(
+                    "la fenêtre ne possède pas d’AppBar enregistrée".into(),
+                )
+            })?
+            .reposition(reservation)
+    }
+
+    pub fn pump_pending_messages(&self) -> Vec<AppBarWindowEvent> {
+        use windows::Win32::UI::Shell::{
+            ABN_FULLSCREENAPP, ABN_POSCHANGED, ABN_STATECHANGE, ABN_WINDOWARRANGE,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE, WM_DISPLAYCHANGE,
+            WM_SETTINGCHANGE,
+        };
+        let mut events = Vec::new();
+        let mut message = MSG::default();
+        while unsafe {
+            PeekMessageW(&mut message, Some(self.hwnd), 0, 0, PM_REMOVE).as_bool()
+        } {
+            if Some(message.message) == self.callback_message {
+                match message.wParam.0 as u32 {
+                    ABN_POSCHANGED => events.push(AppBarWindowEvent::PositionChanged),
+                    ABN_STATECHANGE => events.push(AppBarWindowEvent::StateChanged),
+                    ABN_WINDOWARRANGE | ABN_FULLSCREENAPP => {
+                        events.push(AppBarWindowEvent::WindowArrange)
+                    }
+                    _ => {}
+                }
+            } else if message.message == WM_DISPLAYCHANGE {
+                events.push(AppBarWindowEvent::DisplayChanged);
+            } else if message.message == WM_SETTINGCHANGE {
+                events.push(AppBarWindowEvent::WorkAreaChanged);
+            }
+            unsafe {
+                let _ = TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+        }
+        events
     }
 
     pub fn remove_appbar(&mut self) -> Result<(), PlatformError> {
@@ -388,6 +487,7 @@ impl AppBarWindowHost {
                 self.appbar = Some(appbar);
                 return Err(error);
             }
+            self.callback_message = None;
         }
         Ok(())
     }
