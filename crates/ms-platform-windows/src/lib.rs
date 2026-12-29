@@ -2,7 +2,7 @@
 //! Les mutations du shell seront ajoutées derrière des ports distincts.
 
 use ms_core::SupportStatus;
-use ms_core::{ApplyOperation, Rect, Screen, Snapshot, VirtualDesktopSnapshot};
+use ms_core::{ApplyOperation, Element, Profile, Rect, Screen, Snapshot, VirtualDesktopSnapshot};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -26,31 +26,154 @@ pub trait VirtualDesktopProvider {
 }
 
 pub trait ShellApplyProvider {
-    fn apply_operation(&mut self, operation: &ApplyOperation) -> Result<(), PlatformError>;
-    fn rollback_operation(&mut self, operation: &ApplyOperation) -> Result<(), PlatformError>;
+    fn apply_operation(
+        &mut self,
+        operation: &ApplyOperation,
+        profile: &Profile,
+        snapshot: &Snapshot,
+    ) -> Result<(), PlatformError>;
+    fn rollback_operation(
+        &mut self,
+        operation: &ApplyOperation,
+        profile: &Profile,
+        snapshot: &Snapshot,
+    ) -> Result<(), PlatformError>;
 }
 
 #[derive(Debug, Default)]
-pub struct WindowsShellApplyProvider;
+pub struct WindowsShellApplyProvider {
+    previous_wallpaper: Option<String>,
+}
 
 impl ShellApplyProvider for WindowsShellApplyProvider {
-    fn apply_operation(&mut self, operation: &ApplyOperation) -> Result<(), PlatformError> {
-        Err(PlatformError::MutationUnsupported(format!(
-            "opération {:?}, cible {:?}, élément {:?}",
-            operation,
-            operation.surface_target(),
-            operation.element_id()
-        )))
+    fn apply_operation(
+        &mut self,
+        operation: &ApplyOperation,
+        profile: &Profile,
+        _snapshot: &Snapshot,
+    ) -> Result<(), PlatformError> {
+        let element = operation_element(profile, operation).ok_or_else(|| {
+            PlatformError::MutationUnsupported(format!(
+                "élément {:?} introuvable pour la cible {:?}",
+                operation.element_id(),
+                operation.surface_target()
+            ))
+        })?;
+        match operation {
+            ApplyOperation::SetWallpaper { .. } => {
+                let previous = read_current_wallpaper()?;
+                let path = wallpaper_path(element)?;
+                set_wallpaper(&path)?;
+                self.previous_wallpaper = Some(previous);
+                Ok(())
+            }
+            ApplyOperation::SetSurfaceWallpaper { .. } => Err(PlatformError::MutationUnsupported(
+                "wallpaper par bureau virtuel/écran non supporté par ce provider".into(),
+            )),
+            _ => Err(PlatformError::MutationUnsupported(format!(
+                "opération {:?} non implémentée par le provider initial",
+                operation
+            ))),
+        }
     }
 
-    fn rollback_operation(&mut self, operation: &ApplyOperation) -> Result<(), PlatformError> {
-        Err(PlatformError::MutationUnsupported(format!(
-            "rollback de l'opération {:?}, cible {:?}, élément {:?}",
-            operation,
-            operation.surface_target(),
-            operation.element_id()
-        )))
+    fn rollback_operation(
+        &mut self,
+        operation: &ApplyOperation,
+        _profile: &Profile,
+        _snapshot: &Snapshot,
+    ) -> Result<(), PlatformError> {
+        if !matches!(operation, ApplyOperation::SetWallpaper { .. }) {
+            return Err(PlatformError::MutationUnsupported(format!(
+                "rollback de l'opération {:?} non implémenté",
+                operation
+            )));
+        }
+        let previous = self.previous_wallpaper.take().ok_or_else(|| {
+            PlatformError::MutationUnsupported("aucun wallpaper précédent sauvegardé".into())
+        })?;
+        set_wallpaper(&previous)
     }
+}
+
+fn operation_element<'a>(profile: &'a Profile, operation: &ApplyOperation) -> Option<&'a Element> {
+    let elements = operation
+        .surface_target()
+        .map(|(desktop_id, screen_id)| profile.elements_for_surface(desktop_id, screen_id))
+        .unwrap_or(profile.elements.as_slice());
+    elements
+        .iter()
+        .find(|element| element.id == operation.element_id())
+}
+
+fn wallpaper_path(element: &Element) -> Result<String, PlatformError> {
+    element
+        .properties
+        .get("wallpaper_path")
+        .or_else(|| element.properties.get("path"))
+        .filter(|path| !path.trim().is_empty())
+        .cloned()
+        .ok_or_else(|| {
+            PlatformError::MutationUnsupported(
+                "l’élément wallpaper ne contient pas wallpaper_path ou path".into(),
+            )
+        })
+}
+
+#[cfg(windows)]
+fn read_current_wallpaper() -> Result<String, PlatformError> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows::Win32::UI::WindowsAndMessaging::{SPI_GETDESKWALLPAPER, SystemParametersInfoW};
+    let mut buffer = [0u16; 260];
+    unsafe {
+        SystemParametersInfoW(
+            SPI_GETDESKWALLPAPER,
+            buffer.len() as u32,
+            Some(buffer.as_mut_ptr().cast()),
+            Default::default(),
+        )
+    }
+    .map_err(|error| PlatformError::MutationUnsupported(error.to_string()))?;
+    let length = buffer
+        .iter()
+        .position(|value| *value == 0)
+        .unwrap_or(buffer.len());
+    Ok(OsString::from_wide(&buffer[..length])
+        .to_string_lossy()
+        .into_owned())
+}
+
+#[cfg(not(windows))]
+fn read_current_wallpaper() -> Result<String, PlatformError> {
+    Err(PlatformError::UnsupportedHost)
+}
+
+#[cfg(windows)]
+fn set_wallpaper(path: &str) -> Result<(), PlatformError> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SPI_SETDESKWALLPAPER, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SystemParametersInfoW,
+    };
+    use windows::core::PCWSTR;
+    let wide = std::ffi::OsStr::new(path)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect::<Vec<_>>();
+    unsafe {
+        SystemParametersInfoW(
+            SPI_SETDESKWALLPAPER,
+            0,
+            Some(PCWSTR(wide.as_ptr()).0 as *mut _),
+            SPIF_UPDATEINIFILE | SPIF_SENDCHANGE,
+        )
+    }
+    .map_err(|error| PlatformError::MutationUnsupported(error.to_string()))
+}
+
+#[cfg(not(windows))]
+fn set_wallpaper(_path: &str) -> Result<(), PlatformError> {
+    Err(PlatformError::UnsupportedHost)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

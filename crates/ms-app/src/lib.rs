@@ -1,6 +1,8 @@
 //! Services d'application : persistance, migration et sauvegarde des profils.
 
-use ms_core::{ApplyOperation, ApplyPlan, SettingsDocument, ValidationError, migrate_json};
+use ms_core::{
+    ApplyOperation, ApplyPlan, Profile, SettingsDocument, Snapshot, ValidationError, migrate_json,
+};
 use ms_platform_windows::ShellApplyProvider;
 use std::fs;
 use std::io;
@@ -84,11 +86,17 @@ pub trait ApplyExecutor {
 
 pub struct PlatformApplyExecutor<P> {
     provider: P,
+    profile: Profile,
+    snapshot: Snapshot,
 }
 
 impl<P> PlatformApplyExecutor<P> {
-    pub fn new(provider: P) -> Self {
-        Self { provider }
+    pub fn new(provider: P, profile: Profile, snapshot: Snapshot) -> Self {
+        Self {
+            provider,
+            profile,
+            snapshot,
+        }
     }
 
     pub fn provider(&self) -> &P {
@@ -98,18 +106,26 @@ impl<P> PlatformApplyExecutor<P> {
     pub fn provider_mut(&mut self) -> &mut P {
         &mut self.provider
     }
+
+    pub fn profile(&self) -> &Profile {
+        &self.profile
+    }
+
+    pub fn snapshot(&self) -> &Snapshot {
+        &self.snapshot
+    }
 }
 
 impl<P: ShellApplyProvider> ApplyExecutor for PlatformApplyExecutor<P> {
     fn apply(&mut self, operation: &ApplyOperation) -> Result<(), String> {
         self.provider
-            .apply_operation(operation)
+            .apply_operation(operation, &self.profile, &self.snapshot)
             .map_err(|error| error.to_string())
     }
 
     fn rollback(&mut self, operation: &ApplyOperation) -> Result<(), String> {
         self.provider
-            .rollback_operation(operation)
+            .rollback_operation(operation, &self.profile, &self.snapshot)
             .map_err(|error| error.to_string())
     }
 }
