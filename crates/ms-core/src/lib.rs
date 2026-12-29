@@ -200,9 +200,30 @@ pub struct Capabilities {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ApplyOperation {
-    SetWallpaper { element_id: Id },
-    ConfigureTaskbar { element_id: Id },
-    ConfigureElement { element_id: Id },
+    SetWallpaper {
+        element_id: Id,
+    },
+    ConfigureTaskbar {
+        element_id: Id,
+    },
+    ConfigureElement {
+        element_id: Id,
+    },
+    SetSurfaceWallpaper {
+        desktop_id: Id,
+        screen_id: Id,
+        element_id: Id,
+    },
+    ConfigureSurfaceTaskbar {
+        desktop_id: Id,
+        screen_id: Id,
+        element_id: Id,
+    },
+    ConfigureSurfaceElement {
+        desktop_id: Id,
+        screen_id: Id,
+        element_id: Id,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -583,10 +604,50 @@ impl SettingsDocument {
                 _ => ApplyOperation::ConfigureElement { element_id: e.id },
             })
             .collect::<Vec<_>>();
+        for surface in &profile.surfaces {
+            operations.extend(
+                surface
+                    .elements
+                    .iter()
+                    .filter(|element| element.enabled)
+                    .map(|element| match element.kind {
+                        ElementKind::Wallpaper => ApplyOperation::SetSurfaceWallpaper {
+                            desktop_id: surface.desktop_id,
+                            screen_id: surface.screen_id,
+                            element_id: element.id,
+                        },
+                        ElementKind::Taskbar { .. } => ApplyOperation::ConfigureSurfaceTaskbar {
+                            desktop_id: surface.desktop_id,
+                            screen_id: surface.screen_id,
+                            element_id: element.id,
+                        },
+                        _ => ApplyOperation::ConfigureSurfaceElement {
+                            desktop_id: surface.desktop_id,
+                            screen_id: surface.screen_id,
+                            element_id: element.id,
+                        },
+                    }),
+            );
+        }
         operations.sort_by_key(|op| match op {
             ApplyOperation::SetWallpaper { element_id }
             | ApplyOperation::ConfigureTaskbar { element_id }
-            | ApplyOperation::ConfigureElement { element_id } => element_id.value(),
+            | ApplyOperation::ConfigureElement { element_id } => (0, 0, 0, element_id.value()),
+            ApplyOperation::SetSurfaceWallpaper {
+                desktop_id,
+                screen_id,
+                element_id,
+            }
+            | ApplyOperation::ConfigureSurfaceTaskbar {
+                desktop_id,
+                screen_id,
+                element_id,
+            }
+            | ApplyOperation::ConfigureSurfaceElement {
+                desktop_id,
+                screen_id,
+                element_id,
+            } => (1, desktop_id.value(), screen_id.value(), element_id.value()),
         });
         Ok(ApplyPlan {
             profile_id: profile.id,
@@ -689,6 +750,64 @@ mod tests {
                 .precondition_snapshot,
             snap
         );
+    }
+
+    #[test]
+    fn plans_include_surface_operations_after_global_operations() {
+        let mut doc = sample();
+        let profile = doc.profiles.first_mut().unwrap();
+        profile.elements.push(Element {
+            id: Id::from_u128(4),
+            kind: ElementKind::Taskbar {
+                style: TaskbarStyle::Classic,
+            },
+            bounds: Rect {
+                x: 0,
+                y: 1000,
+                width: 1920,
+                height: 80,
+            },
+            enabled: true,
+            properties: BTreeMap::new(),
+        });
+        profile.surfaces.push(SurfaceConfig {
+            desktop_id: Id::from_u128(3),
+            screen_id: Id::from_u128(2),
+            elements: vec![Element {
+                id: Id::from_u128(5),
+                kind: ElementKind::Wallpaper,
+                bounds: Rect {
+                    x: 0,
+                    y: 0,
+                    width: 1920,
+                    height: 1040,
+                },
+                enabled: true,
+                properties: BTreeMap::new(),
+            }],
+        });
+        let snapshot = Snapshot {
+            captured_at: "test".into(),
+            screens: vec![],
+            virtual_desktops: VirtualDesktopSnapshot::unsupported(),
+            capabilities: Capabilities::default(),
+        };
+        let operations = doc.build_apply_plan(snapshot).unwrap().operations;
+        assert_eq!(operations.len(), 2);
+        assert!(matches!(
+            operations[0],
+            ApplyOperation::ConfigureTaskbar { element_id } if element_id == Id::from_u128(4)
+        ));
+        assert!(matches!(
+            operations[1],
+            ApplyOperation::SetSurfaceWallpaper {
+                desktop_id,
+                screen_id,
+                element_id
+            } if desktop_id == Id::from_u128(3)
+                && screen_id == Id::from_u128(2)
+                && element_id == Id::from_u128(5)
+        ));
     }
 
     #[test]
