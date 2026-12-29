@@ -119,6 +119,31 @@ pub struct VirtualDesktop {
     pub ordinal: u32,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SupportStatus {
+    Available,
+    Partial,
+    #[default]
+    Unsupported,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VirtualDesktopSnapshot {
+    pub status: SupportStatus,
+    pub desktops: Vec<VirtualDesktop>,
+    pub current_desktop: Option<Id>,
+}
+
+impl VirtualDesktopSnapshot {
+    pub fn unsupported() -> Self {
+        Self {
+            status: SupportStatus::Unsupported,
+            desktops: Vec::new(),
+            current_desktop: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Profile {
     pub id: Id,
@@ -139,12 +164,16 @@ pub struct SettingsDocument {
 pub struct Snapshot {
     pub captured_at: String,
     pub screens: Vec<Screen>,
+    pub virtual_desktops: VirtualDesktopSnapshot,
     pub capabilities: Capabilities,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Capabilities {
+    pub monitor_enumeration: bool,
+    pub screen_dpi: bool,
     pub virtual_desktops: bool,
+    pub current_virtual_desktop: bool,
     pub taskbar_replacement: bool,
     pub dwm_thumbnails: bool,
     pub ui_automation_tray: bool,
@@ -468,6 +497,7 @@ mod tests {
         let snap = Snapshot {
             captured_at: "test".into(),
             screens: vec![],
+            virtual_desktops: VirtualDesktopSnapshot::unsupported(),
             capabilities: Capabilities::default(),
         };
         assert_eq!(

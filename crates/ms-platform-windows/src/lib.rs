@@ -1,7 +1,9 @@
 //! Adaptateurs Windows en lecture seule.
 //! Les mutations du shell seront ajoutées derrière des ports distincts.
 
-use ms_core::{Rect, Screen, Snapshot};
+#[cfg(windows)]
+use ms_core::SupportStatus;
+use ms_core::{Rect, Screen, Snapshot, VirtualDesktopSnapshot};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -16,12 +18,25 @@ pub trait PlatformSnapshotProvider {
     fn snapshot(&self) -> Result<Snapshot, PlatformError>;
 }
 
+pub trait VirtualDesktopProvider {
+    fn snapshot(&self) -> Result<VirtualDesktopSnapshot, PlatformError>;
+}
+
 #[derive(Debug, Default)]
 pub struct WindowsSnapshotProvider;
+
+#[derive(Debug, Default)]
+pub struct WindowsVirtualDesktopProvider;
 
 impl PlatformSnapshotProvider for WindowsSnapshotProvider {
     fn snapshot(&self) -> Result<Snapshot, PlatformError> {
         discover_snapshot()
+    }
+}
+
+impl VirtualDesktopProvider for WindowsVirtualDesktopProvider {
+    fn snapshot(&self) -> Result<VirtualDesktopSnapshot, PlatformError> {
+        discover_virtual_desktops()
     }
 }
 
@@ -121,11 +136,35 @@ fn discover_snapshot() -> Result<Snapshot, PlatformError> {
             windows::Win32::Foundation::GetLastError().0,
         ));
     }
+    let virtual_desktops = WindowsVirtualDesktopProvider.snapshot()?;
+    let monitor_enumeration = !screens.is_empty();
+    let screen_dpi = monitor_enumeration && screens.iter().all(|screen| screen.dpi > 0);
+    let virtual_desktop_enumeration = virtual_desktops.status == SupportStatus::Available;
+    let current_virtual_desktop = virtual_desktops.current_desktop.is_some();
     Ok(Snapshot {
         captured_at: unix_timestamp(),
         screens,
-        capabilities: ms_core::Capabilities::default(),
+        virtual_desktops,
+        capabilities: ms_core::Capabilities {
+            monitor_enumeration,
+            screen_dpi,
+            virtual_desktops: virtual_desktop_enumeration,
+            current_virtual_desktop,
+            ..ms_core::Capabilities::default()
+        },
     })
+}
+
+#[cfg(windows)]
+fn discover_virtual_desktops() -> Result<VirtualDesktopSnapshot, PlatformError> {
+    // L'énumération complète passe par des interfaces qui varient selon le build Windows.
+    // Le provider est isolé pour recevoir une implémentation par build sans contaminer le core.
+    Ok(VirtualDesktopSnapshot::unsupported())
+}
+
+#[cfg(not(windows))]
+fn discover_virtual_desktops() -> Result<VirtualDesktopSnapshot, PlatformError> {
+    Err(PlatformError::UnsupportedHost)
 }
 
 #[cfg(not(windows))]
@@ -135,7 +174,8 @@ fn discover_snapshot() -> Result<Snapshot, PlatformError> {
 
 #[cfg(test)]
 mod tests {
-    use super::screen_from_geometry;
+    use super::{VirtualDesktopProvider, WindowsVirtualDesktopProvider, screen_from_geometry};
+    use ms_core::SupportStatus;
 
     #[test]
     fn preserves_negative_virtual_desktop_coordinates() {
@@ -152,5 +192,13 @@ mod tests {
         assert_eq!(screen.bounds.width, 1200);
         assert_eq!(screen.dpi, 144);
         assert!(!screen.primary);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn reports_virtual_desktops_as_unavailable_off_windows() {
+        let result = WindowsVirtualDesktopProvider.snapshot();
+        assert!(result.is_err());
+        assert_eq!(SupportStatus::default(), SupportStatus::Unsupported);
     }
 }

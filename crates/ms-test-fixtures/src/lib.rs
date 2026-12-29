@@ -1,6 +1,8 @@
 //! Fixtures stables pour tester le domaine et le preview sans Windows réel.
 
-use ms_core::{Capabilities, Id, Profile, Rect, Screen, Snapshot, VirtualDesktop};
+use ms_core::{
+    Capabilities, Id, Profile, Rect, Screen, Snapshot, VirtualDesktop, VirtualDesktopSnapshot,
+};
 
 pub fn primary_screen() -> Screen {
     Screen {
@@ -43,6 +45,7 @@ pub fn empty_snapshot() -> Snapshot {
     Snapshot {
         captured_at: "fixture".into(),
         screens: vec![primary_screen()],
+        virtual_desktops: VirtualDesktopSnapshot::unsupported(),
         capabilities: Capabilities::default(),
     }
 }
@@ -74,8 +77,20 @@ pub fn multi_screen_snapshot() -> Snapshot {
     Snapshot {
         captured_at: "fixture-multi-screen".into(),
         screens: vec![primary_screen(), secondary_screen()],
+        virtual_desktops: VirtualDesktopSnapshot {
+            status: ms_core::SupportStatus::Available,
+            desktops: vec![VirtualDesktop {
+                id: Id::from_u128(20),
+                name: "Desktop 1".into(),
+                ordinal: 0,
+            }],
+            current_desktop: Some(Id::from_u128(20)),
+        },
         capabilities: Capabilities {
+            monitor_enumeration: true,
+            screen_dpi: true,
             virtual_desktops: true,
+            current_virtual_desktop: true,
             dwm_thumbnails: true,
             ..Capabilities::default()
         },
