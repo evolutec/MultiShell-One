@@ -231,6 +231,53 @@ pub fn plan_taskbar_layout(screen: &Screen, style: TaskbarStyle) -> TaskbarLayou
 }
 
 #[cfg(windows)]
+pub fn plan_taskbar_layers(
+    profile: &Profile,
+    desktop_id: ms_core::Id,
+    screen_id: ms_core::Id,
+    layout: TaskbarLayout,
+) -> Vec<TaskbarLayer> {
+    let elements = profile.elements_for_surface(desktop_id, screen_id);
+    let mut layers = Vec::new();
+    let mut left = 12u32;
+    let mut right = layout.visual.width.saturating_sub(12);
+    let height = layout.visual.height.saturating_sub(10).max(1);
+    for element in elements.iter().filter(|element| element.enabled) {
+        let (kind, width) = match &element.kind {
+            ms_core::ElementKind::StartPanel => (TaskbarLayerKind::Start, 64),
+            ms_core::ElementKind::PluginApp => (TaskbarLayerKind::PinnedApp, 40),
+            ms_core::ElementKind::Pills => (TaskbarLayerKind::Pill, 92),
+            ms_core::ElementKind::NotificationArea => (TaskbarLayerKind::NotificationArea, 116),
+            ms_core::ElementKind::ControlCenter => (TaskbarLayerKind::ControlCenter, 72),
+            _ => continue,
+        };
+        let bounds = match kind {
+            TaskbarLayerKind::NotificationArea | TaskbarLayerKind::ControlCenter => {
+                right = right.saturating_sub(width);
+                Rect {
+                    x: layout.visual.x + right as i32,
+                    y: layout.visual.y + 5,
+                    width,
+                    height,
+                }
+            }
+            _ => {
+                let bounds = Rect {
+                    x: layout.visual.x + left as i32,
+                    y: layout.visual.y + 5,
+                    width,
+                    height,
+                };
+                left = left.saturating_add(width + 8);
+                bounds
+            }
+        };
+        layers.push(TaskbarLayer { kind, bounds });
+    }
+    layers
+}
+
+#[cfg(windows)]
 pub struct AppBarRegistration {
     hwnd: windows::Win32::Foundation::HWND,
     edge: AppBarEdge,
@@ -366,9 +413,27 @@ pub struct AppBarWindowHost {
 
 #[cfg(windows)]
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub enum TaskbarLayerKind {
+    Start,
+    PinnedApp,
+    Pill,
+    NotificationArea,
+    ControlCenter,
+}
+
+#[cfg(windows)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TaskbarLayer {
+    pub kind: TaskbarLayerKind,
+    pub bounds: Rect,
+}
+
+#[cfg(windows)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TaskbarVisualState {
     pub style: TaskbarStyle,
     pub layout: TaskbarLayout,
+    pub layers: Vec<TaskbarLayer>,
 }
 
 #[cfg(windows)]
@@ -447,6 +512,24 @@ unsafe fn paint_taskbar_hdc(
     }
     unsafe {
         let _ = DeleteObject(HGDIOBJ(brush.0));
+    }
+    for layer in &state.layers {
+        let color = match layer.kind {
+            TaskbarLayerKind::Start => COLORREF(0x00604a32),
+            TaskbarLayerKind::PinnedApp => COLORREF(0x00483f35),
+            TaskbarLayerKind::Pill => COLORREF(0x00564d68),
+            TaskbarLayerKind::NotificationArea => COLORREF(0x003c5147),
+            TaskbarLayerKind::ControlCenter => COLORREF(0x004b5967),
+        };
+        let layer_brush = unsafe { CreateSolidBrush(color) };
+        let left = layer.bounds.x - state.layout.visual.x;
+        let top = layer.bounds.y - state.layout.visual.y;
+        let right = left + layer.bounds.width as i32;
+        let bottom = top + layer.bounds.height as i32;
+        unsafe {
+            let _ = RoundRect(hdc, left, top, right, bottom, 12, 12);
+            let _ = DeleteObject(HGDIOBJ(layer_brush.0));
+        }
     }
 }
 
@@ -586,6 +669,15 @@ impl AppBarWindowHost {
         style: TaskbarStyle,
         layout: TaskbarLayout,
     ) -> Result<(), PlatformError> {
+        self.render_taskbar_layers(style, layout, Vec::new())
+    }
+
+    pub fn render_taskbar_layers(
+        &mut self,
+        style: TaskbarStyle,
+        layout: TaskbarLayout,
+        layers: Vec<TaskbarLayer>,
+    ) -> Result<(), PlatformError> {
         use windows::Win32::Foundation::{COLORREF, RECT};
         use windows::Win32::Graphics::Gdi::{
             CreateSolidBrush, DeleteObject, FillRect, GetDC, HGDIOBJ, ReleaseDC, RoundRect,
@@ -632,7 +724,11 @@ impl AppBarWindowHost {
             let _ = InvalidateRect(Some(self.hwnd), Some(&mut rect), false);
             let _ = UpdateWindow(self.hwnd);
         }
-        let visual = Box::new(TaskbarVisualState { style, layout });
+        let visual = Box::new(TaskbarVisualState {
+            style,
+            layout,
+            layers,
+        });
         self.previous_rendered = self.rendered.replace(visual);
         if let Some(rendered) = self.rendered.as_deref() {
             use windows::Win32::UI::WindowsAndMessaging::{
@@ -826,7 +922,9 @@ impl SurfaceAppBarController {
                 .register_appbar(AppBarEdge::Bottom, 0x8001, layout.reservation)?;
         }
         self.host.render_visual_rect(layout.visual)?;
-        self.host.render_taskbar(style.clone(), layout)?;
+        let layers = plan_taskbar_layers(profile, self.desktop_id, self.screen_id, layout);
+        self.host
+            .render_taskbar_layers(style.clone(), layout, layers)?;
         let state = SurfaceLayoutState {
             desktop_id: self.desktop_id,
             screen_id: self.screen_id,
