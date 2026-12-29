@@ -406,7 +406,9 @@ unsafe extern "system" fn taskbar_wnd_proc(
         if !state.is_null() {
             unsafe { paint_taskbar_hdc(hdc, &*state) };
         }
-        unsafe { EndPaint(hwnd, &paint) };
+        unsafe {
+            let _ = EndPaint(hwnd, &paint);
+        }
         return windows::Win32::Foundation::LRESULT(0);
     }
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
@@ -625,6 +627,7 @@ impl AppBarWindowHost {
         if !painted {
             return Err(PlatformError::Win32(0));
         }
+        apply_taskbar_region(self.hwnd, &style, layout.visual)?;
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), Some(&mut rect), false);
             let _ = UpdateWindow(self.hwnd);
@@ -703,6 +706,73 @@ impl AppBarWindowHost {
         }
         Ok(())
     }
+}
+
+#[cfg(windows)]
+fn apply_taskbar_region(
+    hwnd: windows::Win32::Foundation::HWND,
+    style: &TaskbarStyle,
+    visual: Rect,
+) -> Result<(), PlatformError> {
+    use windows::Win32::Graphics::Gdi::{
+        CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, HGDIOBJ, RGN_DIFF,
+        SetWindowRgn,
+    };
+    let radius = match style {
+        TaskbarStyle::FullWidth | TaskbarStyle::Classic => 0,
+        TaskbarStyle::Dock => 36,
+        TaskbarStyle::Pill | TaskbarStyle::NotchedPill => 48,
+    };
+    if radius == 0 {
+        return Ok(());
+    }
+    let region = unsafe {
+        CreateRoundRectRgn(
+            0,
+            0,
+            visual.width as i32,
+            visual.height as i32,
+            radius,
+            radius,
+        )
+    };
+    if region.is_invalid() {
+        return Err(PlatformError::Win32(0));
+    }
+    if matches!(style, TaskbarStyle::NotchedPill) {
+        let notch_width = visual.width.min(96) as i32;
+        let notch = unsafe {
+            CreateRectRgn(
+                (visual.width as i32 - notch_width) / 2,
+                0,
+                (visual.width as i32 + notch_width) / 2,
+                (visual.height / 3).max(1) as i32,
+            )
+        };
+        if notch.is_invalid() {
+            unsafe {
+                let _ = DeleteObject(HGDIOBJ(region.0));
+            }
+            return Err(PlatformError::Win32(0));
+        }
+        let result = unsafe { CombineRgn(Some(region), Some(region), Some(notch), RGN_DIFF) };
+        unsafe {
+            let _ = DeleteObject(HGDIOBJ(notch.0));
+        }
+        if result.0 == 0 {
+            unsafe {
+                let _ = DeleteObject(HGDIOBJ(region.0));
+            }
+            return Err(PlatformError::Win32(0));
+        }
+    }
+    if unsafe { SetWindowRgn(hwnd, Some(region), true) } == 0 {
+        unsafe {
+            let _ = DeleteObject(HGDIOBJ(region.0));
+        }
+        return Err(PlatformError::Win32(0));
+    }
+    Ok(())
 }
 
 #[cfg(windows)]
