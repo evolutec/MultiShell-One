@@ -14,6 +14,7 @@ MultiShell-One est une réimplémentation indépendante. Les dépôts étudiés 
 | smooth | séparation shell/compose/motion, géométrie pure, restauration | GPL-3.0-only pour l’application, composants séparés permissifs | Réimplémentation indépendante |
 | Lucent-Obsidian | settings versionnés, glass, capture DXGI, taskbar | MIT | Inspiration architecturale ; pas de copie directe |
 | BalamShell-Taskbar | taskbar, tray, thumbnails, glass, guards | GPL-3.0 pour la majorité, composants motion/shapes/compose permissifs | Réimplémentation indépendante |
+| winvd 0.0.49 | énumération en lecture seule des bureaux virtuels Windows 11 24H2 build 26100.2605+ ; GUID, nom et bureau courant | MIT | Dépendance ciblée Windows ; capacité exposée uniquement après validation de la liste, des GUID et du bureau courant |
 
 ## Licence cible initiale
 

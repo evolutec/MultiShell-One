@@ -1,7 +1,6 @@
 //! Adaptateurs Windows en lecture seule.
 //! Les mutations du shell seront ajoutées derrière des ports distincts.
 
-#[cfg(windows)]
 use ms_core::SupportStatus;
 use ms_core::{Rect, Screen, Snapshot, VirtualDesktopSnapshot};
 use thiserror::Error;
@@ -12,6 +11,8 @@ pub enum PlatformError {
     UnsupportedHost,
     #[error("l'énumération des moniteurs Windows a échoué (code {0})")]
     Win32(u32),
+    #[error("l'énumération des bureaux virtuels a échoué: {0}")]
+    VirtualDesktop(String),
 }
 
 pub trait PlatformSnapshotProvider {
@@ -34,6 +35,7 @@ pub enum VirtualDesktopBackend {
     Windows10_17763,
     Windows11_22000,
     Windows11_22621,
+    Windows11_26100_2605,
     Unsupported,
 }
 
@@ -43,6 +45,7 @@ impl VirtualDesktopBackend {
             Self::Windows10_17763 => "Windows10_17763",
             Self::Windows11_22000 => "Windows11_22000",
             Self::Windows11_22621 => "Windows11_22621",
+            Self::Windows11_26100_2605 => "Windows11_26100_2605",
             Self::Unsupported => "Unsupported",
         }
     }
@@ -54,6 +57,7 @@ pub const fn select_virtual_desktop_backend(build: WindowsBuild) -> VirtualDeskt
         17763..=19045 => VirtualDesktopBackend::Windows10_17763,
         22000 => VirtualDesktopBackend::Windows11_22000,
         22621 => VirtualDesktopBackend::Windows11_22621,
+        26100 => VirtualDesktopBackend::Windows11_26100_2605,
         _ => VirtualDesktopBackend::Unsupported,
     }
 }
@@ -120,11 +124,12 @@ pub fn screen_from_geometry(
 #[cfg(windows)]
 fn discover_snapshot() -> Result<Snapshot, PlatformError> {
     use std::mem::size_of;
-    use windows::Win32::Foundation::{BOOL, LPARAM, RECT};
+    use windows::Win32::Foundation::{LPARAM, RECT};
     use windows::Win32::Graphics::Gdi::{
         EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
     };
     use windows::Win32::UI::HiDpi::GetDpiForSystem;
+    use windows::core::BOOL;
 
     unsafe extern "system" fn monitor_callback(
         monitor: HMONITOR,
@@ -132,20 +137,20 @@ fn discover_snapshot() -> Result<Snapshot, PlatformError> {
         _clip: *mut RECT,
         data: LPARAM,
     ) -> BOOL {
-        let screens = &mut *(data.0 as *mut Vec<Screen>);
+        let screens = unsafe { &mut *(data.0 as *mut Vec<Screen>) };
         let mut info = MONITORINFO {
             cbSize: size_of::<MONITORINFO>() as u32,
             rcMonitor: RECT::default(),
             rcWork: RECT::default(),
             dwFlags: 0,
         };
-        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+        if !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
             return BOOL(1);
         }
         let monitor_number = screens.len() + 1;
         let bounds = info.rcMonitor;
         let work = info.rcWork;
-        let dpi = GetDpiForSystem();
+        let dpi = unsafe { GetDpiForSystem() };
         screens.push(screen_from_geometry(
             monitor_number as u128,
             format!("monitor://{monitor_number}"),
@@ -158,7 +163,7 @@ fn discover_snapshot() -> Result<Snapshot, PlatformError> {
         BOOL(1)
     }
 
-    let mut screens = Vec::new();
+    let mut screens: Vec<Screen> = Vec::new();
     let result = unsafe {
         EnumDisplayMonitors(
             None,
@@ -168,13 +173,12 @@ fn discover_snapshot() -> Result<Snapshot, PlatformError> {
         )
     };
     if !result.as_bool() {
-        return Err(PlatformError::Win32(
-            windows::Win32::Foundation::GetLastError().0,
-        ));
+        let error = unsafe { windows::Win32::Foundation::GetLastError().0 };
+        return Err(PlatformError::Win32(error));
     }
     let virtual_desktops = WindowsVirtualDesktopProvider.snapshot()?;
     let monitor_enumeration = !screens.is_empty();
-    let screen_dpi = monitor_enumeration && screens.iter().all(|screen| screen.dpi > 0);
+    let screen_dpi = monitor_enumeration && screens.iter().all(|screen: &Screen| screen.dpi > 0);
     let virtual_desktop_enumeration = virtual_desktops.status == SupportStatus::Available;
     let current_virtual_desktop = virtual_desktops.current_desktop.is_some();
     Ok(Snapshot {
@@ -203,9 +207,12 @@ fn discover_virtual_desktops() -> Result<VirtualDesktopSnapshot, PlatformError> 
             ),
         ));
     }
+    if backend == VirtualDesktopBackend::Windows11_26100_2605 {
+        return discover_with_winvd(backend);
+    }
     Ok(VirtualDesktopSnapshot::unsupported_with_diagnostic(
         format!(
-            "backend {} sélectionné pour {}.{}.{}, interfaces COM internes non encore validées",
+            "backend {} sélectionné pour {}.{}.{}, adaptateur COM non validé",
             backend.label(),
             build.major,
             build.minor,
@@ -215,10 +222,92 @@ fn discover_virtual_desktops() -> Result<VirtualDesktopSnapshot, PlatformError> 
 }
 
 #[cfg(windows)]
+fn discover_with_winvd(
+    backend: VirtualDesktopBackend,
+) -> Result<VirtualDesktopSnapshot, PlatformError> {
+    let desktops = winvd::get_desktops()
+        .map_err(|error| PlatformError::VirtualDesktop(format!("{error:?}")))?;
+    if desktops.is_empty() {
+        return Ok(VirtualDesktopSnapshot::unsupported_with_diagnostic(
+            "winvd a retourné une liste de bureaux vide",
+        ));
+    }
+
+    let mut models = Vec::with_capacity(desktops.len());
+    let mut ids = std::collections::HashSet::new();
+    let mut partial = false;
+    for (ordinal, desktop) in desktops.iter().enumerate() {
+        let guid = desktop
+            .get_id()
+            .map_err(|error| PlatformError::VirtualDesktop(format!("{error:?}")))?;
+        let id = ms_core::Id::from_u128(guid.to_u128());
+        if !ids.insert(id) {
+            return Ok(VirtualDesktopSnapshot::unsupported_with_diagnostic(
+                "winvd a retourné des identifiants de bureaux dupliqués",
+            ));
+        }
+        let name = match desktop.get_name() {
+            Ok(name) if !name.trim().is_empty() => name,
+            _ => {
+                partial = true;
+                format!("Desktop {}", ordinal + 1)
+            }
+        };
+        models.push(ms_core::VirtualDesktop {
+            id,
+            name,
+            ordinal: ordinal as u32,
+        });
+    }
+
+    let current = winvd::get_current_desktop()
+        .map_err(|error| PlatformError::VirtualDesktop(format!("{error:?}")))?
+        .get_id()
+        .map_err(|error| PlatformError::VirtualDesktop(format!("{error:?}")))?;
+    let current_id = ms_core::Id::from_u128(current.to_u128());
+    if !ids.contains(&current_id) {
+        return Ok(VirtualDesktopSnapshot::unsupported_with_diagnostic(
+            "le bureau courant retourné par winvd n'appartient pas à la liste énumérée",
+        ));
+    }
+    Ok(VirtualDesktopSnapshot {
+        status: validated_virtual_desktop_status(
+            !models.is_empty(),
+            ids.len() == models.len(),
+            ids.contains(&current_id),
+            partial,
+        ),
+        desktops: models,
+        current_desktop: Some(current_id),
+        diagnostic: Some(format!(
+            "backend {} validé en lecture seule",
+            backend.label()
+        )),
+    })
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn validated_virtual_desktop_status(
+    has_desktops: bool,
+    unique_ids: bool,
+    current_in_list: bool,
+    partial: bool,
+) -> SupportStatus {
+    if !has_desktops || !unique_ids || !current_in_list {
+        SupportStatus::Unsupported
+    } else if partial {
+        SupportStatus::Partial
+    } else {
+        SupportStatus::Available
+    }
+}
+
+#[cfg(windows)]
 fn detect_windows_build() -> Result<WindowsBuild, PlatformError> {
-    use windows::Win32::System::SystemInformation::{OSVERSIONINFOEXW, RtlGetVersion};
-    let mut version = OSVERSIONINFOEXW {
-        dwOSVersionInfoSize: std::mem::size_of::<OSVERSIONINFOEXW>() as u32,
+    use windows::Wdk::System::SystemServices::RtlGetVersion;
+    use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
+    let mut version = OSVERSIONINFOW {
+        dwOSVersionInfoSize: std::mem::size_of::<OSVERSIONINFOW>() as u32,
         ..Default::default()
     };
     let status = unsafe { RtlGetVersion(&mut version) };
@@ -246,7 +335,7 @@ fn discover_snapshot() -> Result<Snapshot, PlatformError> {
 mod tests {
     use super::{
         VirtualDesktopBackend, VirtualDesktopProvider, WindowsBuild, WindowsVirtualDesktopProvider,
-        screen_from_geometry, select_virtual_desktop_backend,
+        screen_from_geometry, select_virtual_desktop_backend, validated_virtual_desktop_status,
     };
     use ms_core::SupportStatus;
 
@@ -289,9 +378,37 @@ mod tests {
             select_virtual_desktop_backend(WindowsBuild {
                 major: 10,
                 minor: 0,
+                build: 26100
+            }),
+            VirtualDesktopBackend::Windows11_26100_2605
+        );
+        assert_eq!(
+            select_virtual_desktop_backend(WindowsBuild {
+                major: 10,
+                minor: 0,
                 build: 22631
             }),
             VirtualDesktopBackend::Unsupported
+        );
+    }
+
+    #[test]
+    fn validates_26100_status_only_after_list_and_current_match() {
+        assert_eq!(
+            validated_virtual_desktop_status(true, true, true, false),
+            SupportStatus::Available
+        );
+        assert_eq!(
+            validated_virtual_desktop_status(true, true, true, true),
+            SupportStatus::Partial
+        );
+        assert_eq!(
+            validated_virtual_desktop_status(true, true, false, false),
+            SupportStatus::Unsupported
+        );
+        assert_eq!(
+            validated_virtual_desktop_status(false, true, true, false),
+            SupportStatus::Unsupported
         );
     }
 
