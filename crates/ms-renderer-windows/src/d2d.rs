@@ -111,7 +111,11 @@ impl D2dPreviewCanvas {
 
     unsafe fn draw_command(&self, command: &PreviewDrawCommand) -> windows::core::Result<()> {
         match command {
-            PreviewDrawCommand::Wallpaper { .. } => {}
+            PreviewDrawCommand::Wallpaper {
+                bounds, fallback, ..
+            } => {
+                self.fill_rect(*bounds, *fallback, 0.0)?;
+            }
             PreviewDrawCommand::Taskbar { bounds, style, .. } => {
                 let radius = match style {
                     TaskbarStyle::FullWidth | TaskbarStyle::Classic => 0.0,

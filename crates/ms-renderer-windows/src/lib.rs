@@ -53,11 +53,12 @@ mod windows_renderer {
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
-        GetClientRect, GetWindowLongPtrW, IDC_ARROW, LoadCursorW, MSG, PM_REMOVE, PeekMessageW,
-        RegisterClassW, SPI_GETDESKWALLPAPER, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER,
-        SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, WINDOW_EX_STYLE,
-        WM_CLOSE, WM_LBUTTONDOWN, WM_NCDESTROY, WM_PAINT, WM_RBUTTONDOWN, WNDCLASSW,
-        WS_OVERLAPPEDWINDOW,
+        GetClientRect, GetParent, GetWindowLongPtrW, IDC_ARROW, LoadCursorW, MSG, PM_REMOVE,
+        PeekMessageW, RegisterClassW, SPI_GETDESKWALLPAPER, SW_HIDE, SW_SHOW, SWP_NOACTIVATE,
+        SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW,
+        WINDOW_EX_STYLE, WM_CLOSE, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_NCDESTROY, WM_PAINT,
+        WM_RBUTTONDOWN, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_OVERLAPPEDWINDOW,
+        WS_VISIBLE,
     };
     use windows::core::PCWSTR;
 
@@ -114,6 +115,23 @@ mod windows_renderer {
         b'i' as u16,
         b'o' as u16,
         b'n' as u16,
+        0,
+    ];
+    const PREVIEW_CLASS: &[u16] = &[
+        b'M' as u16,
+        b'S' as u16,
+        b'O' as u16,
+        b'_' as u16,
+        b'D' as u16,
+        b'2' as u16,
+        b'D' as u16,
+        b'P' as u16,
+        b'r' as u16,
+        b'e' as u16,
+        b'v' as u16,
+        b'i' as u16,
+        b'e' as u16,
+        b'w' as u16,
         0,
     ];
 
@@ -246,6 +264,7 @@ mod windows_renderer {
 
     struct WindowState {
         display: PanelDisplay,
+        preview_hwnd: HWND,
         d2d_canvas: Option<super::D2dPreviewCanvas>,
         wallpaper_path: Option<String>,
         click: Option<(i32, i32)>,
@@ -296,6 +315,13 @@ mod windows_renderer {
             };
             unsafe {
                 let _ = RegisterClassW(&window_class);
+                let preview_class = WNDCLASSW {
+                    lpfnWndProc: Some(preview_wnd_proc),
+                    hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+                    lpszClassName: PCWSTR(PREVIEW_CLASS.as_ptr()),
+                    ..Default::default()
+                };
+                let _ = RegisterClassW(&preview_class);
             }
             let hwnd = unsafe {
                 CreateWindowExW(
@@ -348,9 +374,29 @@ mod windows_renderer {
                 prune_wallpaper_cache(&mut wallpaper_cache, &needed);
             }
 
-            let d2d_canvas = super::D2dPreviewCanvas::create(hwnd, width, height).ok();
+            let preview = PanelLayout::new_with_bottom_reserve(width, height, 0).preview_area;
+            let preview_hwnd = unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0x00000020),
+                    PCWSTR(PREVIEW_CLASS.as_ptr()),
+                    PCWSTR([0u16].as_ptr()),
+                    WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
+                    preview.x,
+                    preview.y,
+                    preview.width as i32,
+                    preview.height as i32,
+                    Some(hwnd),
+                    None,
+                    None,
+                    None,
+                )
+            }
+            .map_err(|error| RendererError::Win32(error.code().0 as u32))?;
+            let d2d_canvas =
+                super::D2dPreviewCanvas::create(preview_hwnd, preview.width, preview.height).ok();
             let state = Box::new(WindowState {
                 display,
+                preview_hwnd,
                 d2d_canvas,
                 wallpaper_path,
                 click: None,
@@ -435,12 +481,25 @@ mod windows_renderer {
                 (*state).display = display;
                 let mut client = RECT::default();
                 let _ = GetClientRect(self.hwnd, &mut client);
+                let preview = PanelLayout::new_with_bottom_reserve(
+                    (client.right - client.left).max(1) as u32,
+                    (client.bottom - client.top).max(1) as u32,
+                    0,
+                )
+                .preview_area;
+                let _ = SetWindowPos(
+                    (*state).preview_hwnd,
+                    None,
+                    preview.x,
+                    preview.y,
+                    preview.width as i32,
+                    preview.height as i32,
+                    SWP_NOACTIVATE | SWP_NOZORDER,
+                );
                 if let Some(canvas) = (*state).d2d_canvas.as_mut() {
-                    let _ = canvas.resize(
-                        (client.right - client.left).max(1) as u32,
-                        (client.bottom - client.top).max(1) as u32,
-                    );
+                    let _ = canvas.resize(preview.width, preview.height);
                 }
+                let _ = InvalidateRect(Some((*state).preview_hwnd), None, false);
                 let _ = InvalidateRect(Some(self.hwnd), None, false);
                 let _ = UpdateWindow(self.hwnd);
             }
@@ -1312,13 +1371,19 @@ mod windows_renderer {
                 self.last_client_size.1,
                 reserve,
             );
+            let viewport = Rect {
+                x: 0,
+                y: 0,
+                width: layout.preview_area.width,
+                height: layout.preview_area.height,
+            };
             let model = PreviewModel::default();
             model
                 .desktop_preview(
                     &self.profile,
                     &self.snapshot,
                     self.selected_desktop_id,
-                    layout.preview_area,
+                    viewport,
                 )
                 .map(|preview| model.render_scene(&self.profile, &preview))
                 .unwrap_or(PreviewRenderScene {
@@ -1639,9 +1704,6 @@ mod windows_renderer {
                 unsafe {
                     let _ = EndPaint(hwnd, &paint);
                 }
-                if !state.is_null() {
-                    unsafe { paint_d2d_preview(&mut *state) };
-                }
                 LRESULT(0)
             }
             WM_RBUTTONDOWN => {
@@ -1685,6 +1747,55 @@ mod windows_renderer {
             y: i16::from_ne_bytes(((packed >> 16) as u16).to_ne_bytes()) as i32,
         };
         point
+    }
+
+    #[allow(unsafe_op_in_unsafe_fn)]
+    unsafe extern "system" fn preview_wnd_proc(
+        hwnd: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        match message {
+            WM_ERASEBKGND => LRESULT(1),
+            WM_PAINT => {
+                let mut paint = PAINTSTRUCT::default();
+                let _ = BeginPaint(hwnd, &mut paint);
+                let parent = GetParent(hwnd).unwrap_or_default();
+                let state = GetWindowLongPtrW(parent, GWLP_USERDATA) as *mut WindowState;
+                if !state.is_null() {
+                    paint_d2d_preview(&mut *state);
+                }
+                let _ = EndPaint(hwnd, &paint);
+                LRESULT(0)
+            }
+            WM_LBUTTONDOWN | WM_RBUTTONDOWN => {
+                let parent = GetParent(hwnd).unwrap_or_default();
+                let state = GetWindowLongPtrW(parent, GWLP_USERDATA) as *mut WindowState;
+                if !state.is_null() {
+                    let point = lparam_to_client_point(hwnd, lparam);
+                    let mut client = RECT::default();
+                    let _ = GetClientRect(parent, &mut client);
+                    let preview = PanelLayout::new_with_bottom_reserve(
+                        (client.right - client.left).max(1) as u32,
+                        (client.bottom - client.top).max(1) as u32,
+                        0,
+                    )
+                    .preview_area;
+                    let point = POINT {
+                        x: point.x + preview.x,
+                        y: point.y + preview.y,
+                    };
+                    if message == WM_LBUTTONDOWN {
+                        (*state).click = Some((point.x, point.y));
+                    } else {
+                        (*state).right_click = Some((point.x, point.y));
+                    }
+                }
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, message, wparam, lparam),
+        }
     }
 
     unsafe fn paint_panel(hdc: HDC, state: &mut WindowState, client: RECT) {
