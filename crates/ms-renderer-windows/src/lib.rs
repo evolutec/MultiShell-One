@@ -685,7 +685,7 @@ mod windows_renderer {
         header_panel: Option<HeaderPanel>,
         last_client_size: (u32, u32),
         pending_navigation: Option<SettingsNavigation>,
-        pending_apply_wallpaper: Option<(Id, String)>,
+        pending_apply_wallpaper: Option<(Id, Id, String)>,
         dirty: bool,
         save_pending: bool,
     }
@@ -794,7 +794,7 @@ mod windows_renderer {
             self.pending_navigation.take()
         }
 
-        pub fn take_apply_wallpaper(&mut self) -> Option<(Id, String)> {
+        pub fn take_apply_wallpaper(&mut self) -> Option<(Id, Id, String)> {
             self.pending_apply_wallpaper.take()
         }
 
@@ -1000,7 +1000,7 @@ mod windows_renderer {
                         )
                     });
                 if let Some(path) = path {
-                    self.pending_apply_wallpaper = Some((self.selected_desktop_id, path));
+                    self.pending_apply_wallpaper = Some((self.selected_desktop_id, self.selected_screen_id, path));
                 }
                 self.dirty = false;
                 self.save_pending = true;

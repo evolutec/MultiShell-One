@@ -241,16 +241,32 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         }
     };
-    let mut wallpaper_by_surface = wallpaper_map_from_profile(&profile);
-    // apply saved wallpaper for the currently active virtual desktop (primary screen)
-    if let Some(primary_screen_id) = snapshot.screens.first().map(|s| s.id) {
-        if let Some(path) = wallpaper_by_surface.get(&(active_desktop_id, primary_screen_id)).cloned() {
-            match ms_platform_windows::apply_wallpaper(&path) {
-                Ok(()) => println!("MultiShell-One: fond d'écran restauré pour le bureau actif: {path}"),
-                Err(error) => eprintln!("MultiShell-One: restauration fond d'écran impossible: {error}"),
+    fn apply_wallpapers_for_desktop(snapshot: &ms_core::Snapshot, desktop_id: ms_core::Id, wallpaper_by_surface: &std::collections::BTreeMap<(ms_core::Id, ms_core::Id), String>) {
+        for screen in &snapshot.screens {
+            if let Some(path) = wallpaper_by_surface.get(&(desktop_id, screen.id)).cloned() {
+                let per_monitor = ms_platform_windows::apply_wallpaper_for_monitor(&screen.device_path, &path);
+                match per_monitor {
+                    Ok(()) => {
+                        println!("MultiShell-One: fond d'écran appliqué par moniteur ({} / {:?}): {}", screen.name, desktop_id, path);
+                    }
+                    Err(error) => {
+                        eprintln!("MultiShell-One: échec fond par moniteur ({}): {error}", screen.name);
+                        // fallback global only for primary screen to avoid overwriting other monitors
+                        if screen.primary {
+                            match ms_platform_windows::apply_wallpaper(&path) {
+                                Ok(()) => println!("MultiShell-One: fallback fond global appliqué ({}): {}", screen.name, path),
+                                Err(err2) => eprintln!("MultiShell-One: échec fallback fond global ({}): {err2}", screen.name),
+                            }
+                        }
+                    }
+                }
             }
         }
     }
+
+    let mut wallpaper_by_surface = wallpaper_map_from_profile(&profile);
+    // apply saved wallpapers for the currently active virtual desktop (per monitor)
+    apply_wallpapers_for_desktop(&snapshot, active_desktop_id, &wallpaper_by_surface);
     let mut native_icons = discover_native_taskbar_icons();
     let mut last_icon_signature = taskbar_icon_signature(&native_icons);
     let pinned_count = native_icons.iter().filter(|icon| icon.pinned).count();
@@ -345,16 +361,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             if let Ok(current) = ms_platform_windows::current_virtual_desktop_id() {
                 if current != active_desktop_id {
                     active_desktop_id = current;
-                    if let Some(primary_screen_id) = snapshot.screens.first().map(|s| s.id) {
-                        if let Some(path) = wallpaper_by_surface.get(&(active_desktop_id, primary_screen_id)).cloned() {
-                            match ms_platform_windows::apply_wallpaper(&path) {
-                                Ok(()) => println!("MultiShell-One: fond d'écran appliqué (changement de bureau): {path}"),
-                                Err(error) => eprintln!("MultiShell-One: échec application fond (changement de bureau): {error}"),
-                            }
-                        } else {
-                            println!("MultiShell-One: bureau virtuel changé, aucun fond personnalisé enregistré");
-                        }
-                    }
+                    apply_wallpapers_for_desktop(&snapshot, active_desktop_id, &wallpaper_by_surface);
                     // show/hide custom zones per desktop
                     for (screen, taskbar_host, start_host, pills_host, tray_host) in &mut screen_hosts {
                         let (taskbar, start, pills, tray) = build_detached_screen_zones(screen, native_icons.len());
@@ -472,22 +479,28 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         navigation.section
                     );
                 }
-                if let Some((desktop_id, path)) = panel.take_apply_wallpaper() {
-                    // update in-memory map for desktop-switch application
-                    if let Some(primary_screen_id) = snapshot.screens.first().map(|s| s.id) {
-                        wallpaper_by_surface.insert((desktop_id, primary_screen_id), path.clone());
-                    }
+                if let Some((desktop_id, screen_id, path)) = panel.take_apply_wallpaper() {
+                    wallpaper_by_surface.insert((desktop_id, screen_id), path.clone());
                     let current = ms_platform_windows::current_virtual_desktop_id().ok().or(snapshot.virtual_desktops.current_desktop);
                     let is_current = current.map(|id| id == desktop_id).unwrap_or(true);
                     if is_current {
-                        match ms_platform_windows::apply_wallpaper(&path) {
-                            Ok(()) => println!("MultiShell-One: fond d'écran appliqué (bureau actif): {path}"),
-                            Err(error) => {
-                                eprintln!("MultiShell-One: impossible d'appliquer le fond d'écran: {error}")
+                        if let Some(screen) = snapshot.screens.iter().find(|s| s.id == screen_id) {
+                            let per_monitor = ms_platform_windows::apply_wallpaper_for_monitor(&screen.device_path, &path);
+                            match per_monitor {
+                                Ok(()) => println!("MultiShell-One: fond d'écran appliqué par moniteur ({} / bureau actif): {}", screen.name, path),
+                                Err(error) => {
+                                    eprintln!("MultiShell-One: échec fond par moniteur ({}): {error}", screen.name);
+                                    if screen.primary {
+                                        match ms_platform_windows::apply_wallpaper(&path) {
+                                            Ok(()) => println!("MultiShell-One: fallback fond global appliqué ({}): {}", screen.name, path),
+                                            Err(err2) => eprintln!("MultiShell-One: échec fallback fond global ({}): {err2}", screen.name),
+                                        }
+                                    }
+                                }
                             }
                         }
                     } else {
-                        println!("MultiShell-One: fond d'écran sauvegardé pour le bureau {:?} (sera appliqué quand ce bureau deviendra actif): {path}", desktop_id);
+                        println!("MultiShell-One: fond d'écran sauvegardé pour {:?}/{:?} (sera appliqué quand ce bureau deviendra actif): {path}", desktop_id, screen_id);
                     }
                 }
                 if let Some(updated_profile) = panel.take_dirty_profile() {

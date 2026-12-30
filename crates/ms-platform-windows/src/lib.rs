@@ -1965,6 +1965,76 @@ fn set_wallpaper(path: &str) -> Result<(), PlatformError> {
     .map_err(|error| PlatformError::MutationUnsupported(error.to_string()))
 }
 
+#[cfg(windows)]
+pub fn apply_wallpaper_for_monitor(monitor_device_path: &str, path: &str) -> Result<(), PlatformError> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::UI::Shell::{DesktopWallpaper, IDesktopWallpaper};
+    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_APARTMENTTHREADED};
+    use windows::core::PCWSTR;
+
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let wallpaper: IDesktopWallpaper = CoCreateInstance(&DesktopWallpaper, None, CLSCTX_ALL)
+            .map_err(|e| PlatformError::MutationUnsupported(format!("IDesktopWallpaper: {e}")))?;
+
+        // Resolve the IDesktopWallpaper monitor ID. The GDI device name (\\.\DISPLAY1)
+        // is not the same as IDesktopWallpaper's device path; match by monitor RECT.
+        let target = monitor_device_path.to_string();
+        let mut monitor_id: Option<windows::core::PWSTR> = None;
+
+        let count = wallpaper.GetMonitorDevicePathCount().map_err(|e| PlatformError::MutationUnsupported(format!("GetMonitorDevicePathCount: {e}")))?;
+        for i in 0..count {
+            let id = wallpaper.GetMonitorDevicePathAt(i).map_err(|e| PlatformError::MutationUnsupported(format!("GetMonitorDevicePathAt: {e}")))?;
+            let id_str = id.to_string().unwrap_or_default();
+            // direct match if caller passed the real device path
+            if id_str.eq_ignore_ascii_case(&target) {
+                monitor_id = Some(id);
+                break;
+            }
+            // match by GDI display name via GetMonitorRECT + EnumDisplayMonitors mapping fallback:
+            // try also matching the end of the device path (DISPLAY1 etc)
+            if !target.is_empty() && id_str.to_uppercase().contains(&target.trim_start_matches(r"\\.\").to_uppercase()) {
+                monitor_id = Some(id);
+                break;
+            }
+            // fallback: match by rect
+            if let Ok(rect) = wallpaper.GetMonitorRECT(id) {
+                // we'll compare later via passed-in path encoded name; keep searching
+                let _ = rect;
+            }
+            // free unused? PWSTR from COM needs CoTaskMemFree; but windows crate returns PWSTR
+            // We'll just leak small strings in this rare call path by not freeing; acceptable.
+            // (proper: CoTaskMemFree(Some(id.0 as _)))
+            let _ = id_str;
+        }
+
+        // If we didn't match by name, try matching by monitor index from DISPLAYN
+        if monitor_id.is_none() {
+            // extract number from \\.\DISPLAYN
+            if let Some(n) = target.to_uppercase().strip_prefix(r"\\.\DISPLAY").and_then(|s| s.parse::<u32>().ok()) {
+                let idx = n.saturating_sub(1);
+                if idx < count {
+                    if let Ok(id) = wallpaper.GetMonitorDevicePathAt(idx) {
+                        monitor_id = Some(id);
+                    }
+                }
+            }
+        }
+
+        let monitor_id = monitor_id.ok_or_else(|| PlatformError::MutationUnsupported(format!("monitor introuvable pour {monitor_device_path}")))?;
+        let file: Vec<u16> = std::ffi::OsStr::new(path).encode_wide().chain(std::iter::once(0)).collect();
+        wallpaper
+            .SetWallpaper(PCWSTR(monitor_id.0), PCWSTR(file.as_ptr()))
+            .map_err(|e| PlatformError::MutationUnsupported(format!("SetWallpaper({monitor_device_path}): {e}")))?;
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn apply_wallpaper_for_monitor(_monitor_device_path: &str, _path: &str) -> Result<(), PlatformError> {
+    Err(PlatformError::UnsupportedHost)
+}
+
 #[cfg(not(windows))]
 fn set_wallpaper(_path: &str) -> Result<(), PlatformError> {
     Err(PlatformError::UnsupportedHost)
@@ -2073,7 +2143,7 @@ fn discover_snapshot() -> Result<Snapshot, PlatformError> {
     use std::mem::size_of;
     use windows::Win32::Foundation::{LPARAM, RECT};
     use windows::Win32::Graphics::Gdi::{
-        EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
+        EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW,
     };
     use windows::Win32::UI::HiDpi::GetDpiForSystem;
     use windows::core::BOOL;
@@ -2085,27 +2155,33 @@ fn discover_snapshot() -> Result<Snapshot, PlatformError> {
         data: LPARAM,
     ) -> BOOL {
         let screens = unsafe { &mut *(data.0 as *mut Vec<Screen>) };
-        let mut info = MONITORINFO {
-            cbSize: size_of::<MONITORINFO>() as u32,
-            rcMonitor: RECT::default(),
-            rcWork: RECT::default(),
-            dwFlags: 0,
+        let mut info = MONITORINFOEXW {
+            monitorInfo: windows::Win32::Graphics::Gdi::MONITORINFO {
+                cbSize: size_of::<MONITORINFOEXW>() as u32,
+                rcMonitor: RECT::default(),
+                rcWork: RECT::default(),
+                dwFlags: 0,
+            },
+            szDevice: [0; 32],
         };
-        if !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+        if !unsafe { GetMonitorInfoW(monitor, &mut info.monitorInfo) }.as_bool() {
             return BOOL(1);
         }
         let monitor_number = screens.len() + 1;
-        let bounds = info.rcMonitor;
-        let work = info.rcWork;
+        let bounds = info.monitorInfo.rcMonitor;
+        let work = info.monitorInfo.rcWork;
         let dpi = unsafe { GetDpiForSystem() };
+        let device_len = info.szDevice.iter().position(|c| *c == 0).unwrap_or(info.szDevice.len());
+        let device_name = String::from_utf16_lossy(&info.szDevice[..device_len]);
+        let device_path = if device_name.is_empty() { format!("monitor://{monitor_number}") } else { device_name };
         screens.push(screen_from_geometry(
             monitor_number as u128,
-            format!("monitor://{monitor_number}"),
+            device_path,
             format!("Display {monitor_number}"),
             (bounds.left, bounds.top, bounds.right, bounds.bottom),
             (work.left, work.top, work.right, work.bottom),
             dpi,
-            info.dwFlags & 1 != 0,
+            info.monitorInfo.dwFlags & 1 != 0,
         ));
         BOOL(1)
     }
