@@ -182,7 +182,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         map
     }
 
-    let (profile, mut active_desktop_id) = {
+    let (mut profile, mut active_desktop_id) = {
         let (runtime_p, active_desktop_id) = runtime_profile(&snapshot);
         match store.load_document() {
         Ok(Some(doc)) => {
@@ -262,30 +262,65 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         running_count
     );
 
+    fn element_enabled_for_surface(profile: &ms_core::Profile, desktop_id: ms_core::Id, screen_id: ms_core::Id, kind: &ms_core::ElementKind) -> bool {
+        for surface in &profile.surfaces {
+            if surface.desktop_id != desktop_id || surface.screen_id != screen_id { continue; }
+            for el in &surface.elements {
+                if std::mem::discriminant(&el.kind) == std::mem::discriminant(kind) {
+                    return el.enabled;
+                }
+            }
+        }
+        true
+    }
+    fn taskbar_enabled_for_surface(profile: &ms_core::Profile, desktop_id: ms_core::Id, screen_id: ms_core::Id) -> bool {
+        element_enabled_for_surface(profile, desktop_id, screen_id, &ms_core::ElementKind::Taskbar { style: ms_core::TaskbarStyle::Dock })
+    }
+
     let mut screen_hosts = Vec::with_capacity(snapshot.screens.len());
     for screen in &snapshot.screens {
         let (taskbar, start, pills, tray) = build_detached_screen_zones(screen, native_icons.len());
+        let taskbar_enabled = taskbar_enabled_for_surface(&profile, active_desktop_id, screen.id);
+        let start_enabled = element_enabled_for_surface(&profile, active_desktop_id, screen.id, &ms_core::ElementKind::StartPanel);
+        let pills_enabled = element_enabled_for_surface(&profile, active_desktop_id, screen.id, &ms_core::ElementKind::Pills);
+        let tray_enabled = element_enabled_for_surface(&profile, active_desktop_id, screen.id, &ms_core::ElementKind::NotificationArea);
 
         let mut taskbar_host = AppBarWindowHost::create()?;
-        taskbar_host.render_visual_rect(taskbar.0.visual)?;
-        taskbar_host.render_taskbar_layers_with_icons(
-            TaskbarStyle::Dock,
-            taskbar.0,
-            taskbar.1,
-            native_icons.clone(),
-        )?;
+        if taskbar_enabled {
+            taskbar_host.render_visual_rect(taskbar.0.visual)?;
+            taskbar_host.render_taskbar_layers_with_icons(
+                TaskbarStyle::Dock,
+                taskbar.0,
+                taskbar.1,
+                native_icons.clone(),
+            )?;
+        } else {
+            taskbar_host.hide_window();
+        }
 
         let mut start_host = AppBarWindowHost::create()?;
-        start_host.render_visual_rect(start.0.visual)?;
-        start_host.render_taskbar_layers(TaskbarStyle::Dock, start.0, start.1)?;
+        if start_enabled {
+            start_host.render_visual_rect(start.0.visual)?;
+            start_host.render_taskbar_layers(TaskbarStyle::Dock, start.0, start.1)?;
+        } else {
+            start_host.hide_window();
+        }
 
         let mut pills_host = AppBarWindowHost::create()?;
-        pills_host.render_visual_rect(pills.0.visual)?;
-        pills_host.render_taskbar_layers(TaskbarStyle::Dock, pills.0, pills.1)?;
+        if pills_enabled {
+            pills_host.render_visual_rect(pills.0.visual)?;
+            pills_host.render_taskbar_layers(TaskbarStyle::Dock, pills.0, pills.1)?;
+        } else {
+            pills_host.hide_window();
+        }
 
         let mut tray_host = AppBarWindowHost::create()?;
-        tray_host.render_visual_rect(tray.0.visual)?;
-        tray_host.render_taskbar_layers(TaskbarStyle::Dock, tray.0, tray.1)?;
+        if tray_enabled {
+            tray_host.render_visual_rect(tray.0.visual)?;
+            tray_host.render_taskbar_layers(TaskbarStyle::Dock, tray.0, tray.1)?;
+        } else {
+            tray_host.hide_window();
+        }
 
         println!(
             "MultiShell-One: zones détachées lancées sur {} (Start, Taskbar, Pills, Tray)",
@@ -319,6 +354,26 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         } else {
                             println!("MultiShell-One: bureau virtuel changé, aucun fond personnalisé enregistré");
                         }
+                    }
+                    // show/hide custom zones per desktop
+                    for (screen, taskbar_host, start_host, pills_host, tray_host) in &mut screen_hosts {
+                        let (taskbar, start, pills, tray) = build_detached_screen_zones(screen, native_icons.len());
+                        if taskbar_enabled_for_surface(&profile, active_desktop_id, screen.id) {
+                            let _ = taskbar_host.render_visual_rect(taskbar.0.visual);
+                            let _ = taskbar_host.render_taskbar_layers_with_icons(TaskbarStyle::Dock, taskbar.0, taskbar.1, native_icons.clone());
+                        } else { taskbar_host.hide_window(); }
+                        if element_enabled_for_surface(&profile, active_desktop_id, screen.id, &ms_core::ElementKind::StartPanel) {
+                            let _ = start_host.render_visual_rect(start.0.visual);
+                            let _ = start_host.render_taskbar_layers(TaskbarStyle::Dock, start.0, start.1);
+                        } else { start_host.hide_window(); }
+                        if element_enabled_for_surface(&profile, active_desktop_id, screen.id, &ms_core::ElementKind::Pills) {
+                            let _ = pills_host.render_visual_rect(pills.0.visual);
+                            let _ = pills_host.render_taskbar_layers(TaskbarStyle::Dock, pills.0, pills.1);
+                        } else { pills_host.hide_window(); }
+                        if element_enabled_for_surface(&profile, active_desktop_id, screen.id, &ms_core::ElementKind::NotificationArea) {
+                            let _ = tray_host.render_visual_rect(tray.0.visual);
+                            let _ = tray_host.render_taskbar_layers(TaskbarStyle::Dock, tray.0, tray.1);
+                        } else { tray_host.hide_window(); }
                     }
                 }
             }
@@ -362,19 +417,22 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     | AppBarWindowEvent::WorkAreaChanged => {
                         let (taskbar, start, pills, tray) =
                             build_detached_screen_zones(screen, native_icons.len());
-                        taskbar_host.render_visual_rect(taskbar.0.visual)?;
-                        taskbar_host.render_taskbar_layers_with_icons(
-                            TaskbarStyle::Dock,
-                            taskbar.0,
-                            taskbar.1,
-                            native_icons.clone(),
-                        )?;
-                        start_host.render_visual_rect(start.0.visual)?;
-                        start_host.render_taskbar_layers(TaskbarStyle::Dock, start.0, start.1)?;
-                        pills_host.render_visual_rect(pills.0.visual)?;
-                        pills_host.render_taskbar_layers(TaskbarStyle::Dock, pills.0, pills.1)?;
-                        tray_host.render_visual_rect(tray.0.visual)?;
-                        tray_host.render_taskbar_layers(TaskbarStyle::Dock, tray.0, tray.1)?;
+                        if taskbar_enabled_for_surface(&profile, active_desktop_id, screen.id) {
+                            taskbar_host.render_visual_rect(taskbar.0.visual)?;
+                            taskbar_host.render_taskbar_layers_with_icons(TaskbarStyle::Dock, taskbar.0, taskbar.1, native_icons.clone())?;
+                        } else { taskbar_host.hide_window(); }
+                        if element_enabled_for_surface(&profile, active_desktop_id, screen.id, &ms_core::ElementKind::StartPanel) {
+                            start_host.render_visual_rect(start.0.visual)?;
+                            start_host.render_taskbar_layers(TaskbarStyle::Dock, start.0, start.1)?;
+                        } else { start_host.hide_window(); }
+                        if element_enabled_for_surface(&profile, active_desktop_id, screen.id, &ms_core::ElementKind::Pills) {
+                            pills_host.render_visual_rect(pills.0.visual)?;
+                            pills_host.render_taskbar_layers(TaskbarStyle::Dock, pills.0, pills.1)?;
+                        } else { pills_host.hide_window(); }
+                        if element_enabled_for_surface(&profile, active_desktop_id, screen.id, &ms_core::ElementKind::NotificationArea) {
+                            tray_host.render_visual_rect(tray.0.visual)?;
+                            tray_host.render_taskbar_layers(TaskbarStyle::Dock, tray.0, tray.1)?;
+                        } else { tray_host.hide_window(); }
                     }
                     _ => {}
                 }
@@ -390,13 +448,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 for (screen, taskbar_host, _, _, _) in &mut screen_hosts {
                     let (taskbar, _, _, _) =
                         build_detached_screen_zones(screen, native_icons.len());
-                    taskbar_host.render_visual_rect(taskbar.0.visual)?;
-                    taskbar_host.render_taskbar_layers_with_icons(
-                        TaskbarStyle::Dock,
-                        taskbar.0,
-                        taskbar.1,
-                        native_icons.clone(),
-                    )?;
+                    if taskbar_enabled_for_surface(&profile, active_desktop_id, screen.id) {
+                        taskbar_host.render_visual_rect(taskbar.0.visual)?;
+                        taskbar_host.render_taskbar_layers_with_icons(
+                            TaskbarStyle::Dock,
+                            taskbar.0,
+                            taskbar.1,
+                            native_icons.clone(),
+                        )?;
+                    } else {
+                        taskbar_host.hide_window();
+                    }
                 }
             }
         }
@@ -440,8 +502,35 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     } else {
                         println!("MultiShell-One: personnalisations sauvegardées");
                     }
-                    // keep runtime profile in sync
-                    // (profile variable is not mutable here; persistence is the source of truth)
+                    profile = updated_profile;
+                    wallpaper_by_surface = wallpaper_map_from_profile(&profile);
+                    if let Ok(current) = ms_platform_windows::current_virtual_desktop_id() {
+                        active_desktop_id = current;
+                    }
+                    for (screen, taskbar_host, start_host, pills_host, tray_host) in &mut screen_hosts {
+                        let (taskbar, start, pills, tray) = build_detached_screen_zones(screen, native_icons.len());
+                        let tb = taskbar_enabled_for_surface(&profile, active_desktop_id, screen.id);
+                        let st = element_enabled_for_surface(&profile, active_desktop_id, screen.id, &ms_core::ElementKind::StartPanel);
+                        let pi = element_enabled_for_surface(&profile, active_desktop_id, screen.id, &ms_core::ElementKind::Pills);
+                        let tr = element_enabled_for_surface(&profile, active_desktop_id, screen.id, &ms_core::ElementKind::NotificationArea);
+                        eprintln!("[ms] apply screen='{}' desktop={:?} tb={} start={} pills={} tray={}", screen.name, active_desktop_id, tb, st, pi, tr);
+                        if tb {
+                            let _ = taskbar_host.render_visual_rect(taskbar.0.visual);
+                            let _ = taskbar_host.render_taskbar_layers_with_icons(TaskbarStyle::Dock, taskbar.0, taskbar.1, native_icons.clone());
+                        } else { taskbar_host.hide_window(); }
+                        if st {
+                            let _ = start_host.render_visual_rect(start.0.visual);
+                            let _ = start_host.render_taskbar_layers(TaskbarStyle::Dock, start.0, start.1);
+                        } else { start_host.hide_window(); }
+                        if pi {
+                            let _ = pills_host.render_visual_rect(pills.0.visual);
+                            let _ = pills_host.render_taskbar_layers(TaskbarStyle::Dock, pills.0, pills.1);
+                        } else { pills_host.hide_window(); }
+                        if tr {
+                            let _ = tray_host.render_visual_rect(tray.0.visual);
+                            let _ = tray_host.render_taskbar_layers(TaskbarStyle::Dock, tray.0, tray.1);
+                        } else { tray_host.hide_window(); }
+                    }
                 }
             }
         }

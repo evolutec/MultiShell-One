@@ -1189,6 +1189,13 @@ impl AppBarWindowHost {
         }
     }
 
+    pub fn hide_window(&self) {
+        use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, ShowWindow};
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_HIDE);
+        }
+    }
+
     pub fn render_taskbar(
         &mut self,
         style: TaskbarStyle,

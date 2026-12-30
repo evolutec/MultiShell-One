@@ -158,10 +158,15 @@ mod windows_renderer {
 
     #[derive(Debug, Clone)]
     struct ElementPrefs {
+        taskbar_enabled: bool,
         taskbar_style: TaskbarStyle,
         taskbar_length_pct: u32,
         taskbar_height_px: u32,
         taskbar_icon_size: u32,
+        start_enabled: bool,
+        start_compact: bool,
+        pills_enabled: bool,
+        tray_enabled: bool,
         tray_show_date: bool,
         tray_show_time: bool,
         tray_24h: bool,
@@ -170,16 +175,20 @@ mod windows_renderer {
         pill_media: bool,
         pill_stats: bool,
         pill_network: bool,
-        start_compact: bool,
     }
 
     impl Default for ElementPrefs {
         fn default() -> Self {
             Self {
+                taskbar_enabled: true,
                 taskbar_style: TaskbarStyle::Dock,
                 taskbar_length_pct: 58,
                 taskbar_height_px: 44,
                 taskbar_icon_size: 22,
+                start_enabled: true,
+                start_compact: true,
+                pills_enabled: true,
+                tray_enabled: true,
                 tray_show_date: true,
                 tray_show_time: true,
                 tray_24h: true,
@@ -188,7 +197,6 @@ mod windows_renderer {
                 pill_media: true,
                 pill_stats: false,
                 pill_network: true,
-                start_compact: true,
             }
         }
     }
@@ -210,6 +218,8 @@ mod windows_renderer {
         screen_id: Id,
         screens: Vec<ScreenInfo>,
         prefs: ElementPrefs,
+        screen_prefs: BTreeMap<Id, ElementPrefs>,
+        screen_wallpapers: BTreeMap<Id, Option<String>>,
         wallpaper_path: Option<String>,
         custom_panel: Option<CustomPanelState>,
         header_panel: Option<HeaderPanel>,
@@ -550,7 +560,8 @@ mod windows_renderer {
     fn compute_side_by_side_monitors(
         area: Rect,
         screens: &[ScreenInfo],
-        prefs: &ElementPrefs,
+        prefs_by_screen: &BTreeMap<Id, ElementPrefs>,
+        fallback: &ElementPrefs,
     ) -> Vec<(Id, MonitorPreviewRects)> {
         if screens.is_empty() {
             return Vec::new();
@@ -586,6 +597,7 @@ mod windows_renderer {
             .iter()
             .zip(raw_sizes)
             .map(|(screen, (mon_w, mon_h))| {
+                let prefs = prefs_by_screen.get(&screen.id).unwrap_or(fallback);
                 let mon_y = area.y + label_h + 8;
                 let monitor = Rect {
                     x: cursor_x,
@@ -666,7 +678,7 @@ mod windows_renderer {
         selected_desktop_id: Id,
         selected_screen_id: Id,
         prefs: ElementPrefs,
-        prefs_by_desktop: BTreeMap<Id, ElementPrefs>,
+        prefs_by_surface: BTreeMap<(Id, Id), ElementPrefs>,
         wallpaper_by_surface: BTreeMap<(Id, Id), String>,
         system_wallpaper_path: Option<String>,
         custom_panel: Option<CustomPanelState>,
@@ -694,18 +706,14 @@ mod windows_renderer {
                 .map(|screen| screen.id)
                 .ok_or(RendererError::PreviewUnavailable)?;
             let system_wallpaper_path = read_system_wallpaper_path();
-            let prefs_by_desktop = profile
-                .desktops
-                .iter()
-                .map(|desktop| {
-                    (
-                        desktop.id,
-                        preferences_for_surface(&profile, desktop.id, selected_screen_id),
-                    )
-                })
-                .collect::<BTreeMap<_, _>>();
-            let prefs = prefs_by_desktop
-                .get(&desktop_id)
+            let mut prefs_by_surface = BTreeMap::new();
+            for desktop in &profile.desktops {
+                for screen in &profile.screens {
+                    prefs_by_surface.insert((desktop.id, screen.id), preferences_for_surface(&profile, desktop.id, screen.id));
+                }
+            }
+            let prefs = prefs_by_surface
+                .get(&(desktop_id, selected_screen_id))
                 .cloned()
                 .unwrap_or_default();
             let initial_display = build_display(
@@ -713,7 +721,7 @@ mod windows_renderer {
                 &snapshot,
                 desktop_id,
                 selected_screen_id,
-                &prefs,
+                &prefs_by_surface,
                 &BTreeMap::new(),
                 None,
                 None,
@@ -729,7 +737,7 @@ mod windows_renderer {
                 selected_desktop_id: desktop_id,
                 selected_screen_id,
                 prefs,
-                prefs_by_desktop,
+                prefs_by_surface,
                 wallpaper_by_surface: BTreeMap::new(),
                 system_wallpaper_path,
                 custom_panel: None,
@@ -811,8 +819,15 @@ mod windows_renderer {
                 .unwrap_or(0);
             let layout = PanelLayout::new_with_bottom_reserve(client_size.0, client_size.1, reserve);
             let screens = self.screen_infos();
+            let mut prefs_map: BTreeMap<Id, ElementPrefs> = BTreeMap::new();
+            for s in &screens {
+                let p = self.prefs_by_surface.get(&(self.selected_desktop_id, s.id)).cloned().unwrap_or_else(|| self.prefs.clone());
+                prefs_map.insert(s.id, p);
+            }
+            // ensure selected screen uses current in-memory prefs
+            prefs_map.insert(self.selected_screen_id, self.prefs.clone());
             let monitors =
-                compute_side_by_side_monitors(layout.preview_area, &screens, &self.prefs);
+                compute_side_by_side_monitors(layout.preview_area, &screens, &prefs_map, &self.prefs);
 
             let Some((screen_id, rects)) = monitors
                 .into_iter()
@@ -821,37 +836,37 @@ mod windows_renderer {
                 return self.custom_panel.take().is_some();
             };
 
-            self.selected_screen_id = screen_id;
+            // switch selected screen safely (preserve current prefs)
+            if screen_id != self.selected_screen_id {
+                self.prefs_by_surface
+                    .insert((self.selected_desktop_id, self.selected_screen_id), self.prefs.clone());
+                self.selected_screen_id = screen_id;
+                self.prefs = self
+                    .prefs_by_surface
+                    .get(&(self.selected_desktop_id, screen_id))
+                    .cloned()
+                    .unwrap_or_else(|| preferences_for_surface(&self.profile, self.selected_desktop_id, screen_id));
+            }
             self.header_panel = None;
 
             let target = if rects.start.contains(x, y) {
-                Some(CustomTarget::Start)
+                CustomTarget::Start
             } else if rects.pills.contains(x, y) {
-                Some(CustomTarget::Pills)
+                CustomTarget::Pills
             } else if rects.tray.contains(x, y) {
-                Some(CustomTarget::Tray)
+                CustomTarget::Tray
             } else if rects.taskbar.contains(x, y) {
-                Some(CustomTarget::Taskbar)
+                CustomTarget::Taskbar
             } else {
-                None
+                CustomTarget::Wallpaper
             };
 
-            if let Some(target) = target {
-                self.custom_panel = Some(CustomPanelState {
-                    target,
-                    screen_id,
-                    desktop_id: self.selected_desktop_id,
-                });
-                true
-            } else {
-                // Clic droit sur fond d'écran : affiche panneau fond d'écran (sans ouvrir le picker)
-                self.custom_panel = Some(CustomPanelState {
-                    target: CustomTarget::Wallpaper,
-                    screen_id,
-                    desktop_id: self.selected_desktop_id,
-                });
-                true
-            }
+            self.custom_panel = Some(CustomPanelState {
+                target,
+                screen_id,
+                desktop_id: self.selected_desktop_id,
+            });
+            true
         }
 
         fn handle_custom_panel_click(&mut self, x: i32, y: i32, client_w: u32, client_h: u32) -> Option<bool> {
@@ -869,14 +884,17 @@ mod windows_renderer {
             self.selected_desktop_id = panel.desktop_id;
             self.selected_screen_id = panel.screen_id;
             self.prefs = self
-                .prefs_by_desktop
-                .get(&panel.desktop_id)
+                .prefs_by_surface
+                .get(&(panel.desktop_id, panel.screen_id))
                 .cloned()
                 .unwrap_or_else(|| preferences_for_surface(&self.profile, panel.desktop_id, panel.screen_id));
 
             match panel.target {
                 CustomTarget::Taskbar => match row {
                     0 => {
+                        self.prefs.taskbar_enabled = !self.prefs.taskbar_enabled;
+                    }
+                    1 => {
                         let styles = [
                             TaskbarStyle::Dock,
                             TaskbarStyle::Pill,
@@ -887,21 +905,21 @@ mod windows_renderer {
                         let pos = styles.iter().position(|s| *s == self.prefs.taskbar_style).unwrap_or(0);
                         self.prefs.taskbar_style = styles[(pos + 1) % styles.len()].clone();
                     }
-                    1 => {
+                    2 => {
                         self.prefs.taskbar_length_pct = if right_half {
                             (self.prefs.taskbar_length_pct + 5).min(100)
                         } else {
                             self.prefs.taskbar_length_pct.saturating_sub(5).max(35)
                         };
                     }
-                    2 => {
+                    3 => {
                         self.prefs.taskbar_height_px = if right_half {
                             (self.prefs.taskbar_height_px + 4).min(64)
                         } else {
                             self.prefs.taskbar_height_px.saturating_sub(4).max(28)
                         };
                     }
-                    3 => {
+                    4 => {
                         self.prefs.taskbar_icon_size = if right_half {
                             (self.prefs.taskbar_icon_size + 2).min(34)
                         } else {
@@ -911,21 +929,24 @@ mod windows_renderer {
                     _ => { self.custom_panel = None; }
                 },
                 CustomTarget::Tray => match row {
-                    0 => self.prefs.tray_show_date = !self.prefs.tray_show_date,
-                    1 => self.prefs.tray_show_time = !self.prefs.tray_show_time,
-                    2 => self.prefs.tray_24h = !self.prefs.tray_24h,
-                    3 => self.prefs.tray_hidden_zone = !self.prefs.tray_hidden_zone,
+                    0 => self.prefs.tray_enabled = !self.prefs.tray_enabled,
+                    1 => self.prefs.tray_show_date = !self.prefs.tray_show_date,
+                    2 => self.prefs.tray_show_time = !self.prefs.tray_show_time,
+                    3 => self.prefs.tray_24h = !self.prefs.tray_24h,
+                    4 => self.prefs.tray_hidden_zone = !self.prefs.tray_hidden_zone,
                     _ => { self.custom_panel = None; }
                 },
                 CustomTarget::Pills => match row {
-                    0 => self.prefs.pill_weather = !self.prefs.pill_weather,
-                    1 => self.prefs.pill_media = !self.prefs.pill_media,
-                    2 => self.prefs.pill_stats = !self.prefs.pill_stats,
-                    3 => self.prefs.pill_network = !self.prefs.pill_network,
+                    0 => self.prefs.pills_enabled = !self.prefs.pills_enabled,
+                    1 => self.prefs.pill_weather = !self.prefs.pill_weather,
+                    2 => self.prefs.pill_media = !self.prefs.pill_media,
+                    3 => self.prefs.pill_stats = !self.prefs.pill_stats,
+                    4 => self.prefs.pill_network = !self.prefs.pill_network,
                     _ => { self.custom_panel = None; }
                 },
                 CustomTarget::Start => match row {
-                    0 => self.prefs.start_compact = !self.prefs.start_compact,
+                    0 => self.prefs.start_enabled = !self.prefs.start_enabled,
+                    1 => self.prefs.start_compact = !self.prefs.start_compact,
                     _ => { self.custom_panel = None; }
                 },
                 CustomTarget::Wallpaper => match row {
@@ -940,8 +961,12 @@ mod windows_renderer {
                     _ => { self.custom_panel = None; }
                 },
             }
-            if matches!(panel.target, CustomTarget::Taskbar) {
-                self.upsert_taskbar_style(panel.desktop_id, panel.screen_id, self.prefs.taskbar_style.clone());
+            match panel.target {
+                CustomTarget::Taskbar => self.upsert_taskbar_style(panel.desktop_id, panel.screen_id, self.prefs.clone()),
+                CustomTarget::Start => self.upsert_element_enabled(panel.desktop_id, panel.screen_id, ElementKind::StartPanel, self.prefs.start_enabled, Some(("start_compact".into(), self.prefs.start_compact.to_string()))),
+                CustomTarget::Pills => self.upsert_element_enabled(panel.desktop_id, panel.screen_id, ElementKind::Pills, self.prefs.pills_enabled, None),
+                CustomTarget::Tray => self.upsert_element_enabled(panel.desktop_id, panel.screen_id, ElementKind::NotificationArea, self.prefs.tray_enabled, None),
+                CustomTarget::Wallpaper => {}
             }
             Some(true)
         }
@@ -1008,12 +1033,12 @@ mod windows_renderer {
                 .map(|desktop| desktop.id)
                 .collect();
             if let Some(desktop_id) = desktop_card_at(&layout, &desktop_ids, x, y) {
-                self.prefs_by_desktop
-                    .insert(self.selected_desktop_id, self.prefs.clone());
+                self.prefs_by_surface
+                    .insert((self.selected_desktop_id, self.selected_screen_id), self.prefs.clone());
                 self.selected_desktop_id = desktop_id;
                 self.prefs = self
-                    .prefs_by_desktop
-                    .get(&desktop_id)
+                    .prefs_by_surface
+                    .get(&(desktop_id, self.selected_screen_id))
                     .cloned()
                     .unwrap_or_else(|| {
                         preferences_for_surface(&self.profile, desktop_id, self.selected_screen_id)
@@ -1023,38 +1048,25 @@ mod windows_renderer {
                 return true;
             }
 
-            // Clic gauche sur un moniteur dans l'aperçu côte à côte
+            // Clic gauche sur un moniteur dans l'aperçu côte à côte: sélectionne l'écran uniquement.
             let screens = self.screen_infos();
             let monitors =
-                compute_side_by_side_monitors(layout.preview_area, &screens, &self.prefs);
-            if let Some((screen_id, rects)) = monitors
+                compute_side_by_side_monitors(layout.preview_area, &screens, &BTreeMap::from([ (self.selected_screen_id, self.prefs.clone()) ]), &self.prefs);
+            if let Some((screen_id, _rects)) = monitors
                 .into_iter()
                 .find(|(_, rects)| rects.monitor.contains(x, y))
             {
+                self.prefs_by_surface
+                    .insert((self.selected_desktop_id, self.selected_screen_id), self.prefs.clone());
                 self.selected_screen_id = screen_id;
+                self.prefs = self
+                    .prefs_by_surface
+                    .get(&(self.selected_desktop_id, screen_id))
+                    .cloned()
+                    .unwrap_or_else(|| preferences_for_surface(&self.profile, self.selected_desktop_id, screen_id));
                 self.header_panel = None;
-
-                let on_element = rects.start.contains(x, y)
-                    || rects.taskbar.contains(x, y)
-                    || rects.pills.contains(x, y)
-                    || rects.tray.contains(x, y);
-
-                if !on_element {
-                    // Fond d'écran : ouvrir le sélecteur + afficher panneau wallpaper
-                    self.custom_panel = Some(CustomPanelState {
-                        target: CustomTarget::Wallpaper,
-                        screen_id,
-                        desktop_id: self.selected_desktop_id,
-                    });
-                    if let Some(path) = pick_wallpaper_file() {
-                        self.wallpaper_by_surface
-                            .insert((self.selected_desktop_id, screen_id), path.clone());
-                        self.upsert_wallpaper(self.selected_desktop_id, screen_id, path);
-                    }
-                } else {
-                    // Clic gauche sur élément : sélectionne l'écran, ferme panneau flottant
-                    self.custom_panel = None;
-                }
+                // left-click does not open wallpaper picker nor element actions
+                self.custom_panel = None;
                 return true;
             }
 
@@ -1124,7 +1136,7 @@ mod windows_renderer {
             self.save_pending = true;
         }
 
-        fn upsert_taskbar_style(&mut self, desktop_id: Id, screen_id: Id, style: TaskbarStyle) {
+        fn upsert_taskbar_style(&mut self, desktop_id: Id, screen_id: Id, prefs: ElementPrefs) {
             if let Some(surface) = self
                 .profile
                 .surfaces
@@ -1132,22 +1144,44 @@ mod windows_renderer {
                 .find(|s| s.desktop_id == desktop_id && s.screen_id == screen_id)
             {
                 if let Some(el) = surface.elements.iter_mut().find(|e| matches!(e.kind, ElementKind::Taskbar { .. })) {
-                    el.kind = ElementKind::Taskbar { style };
-                    el.enabled = true;
+                    el.kind = ElementKind::Taskbar { style: prefs.taskbar_style };
+                    el.enabled = prefs.taskbar_enabled;
+                    el.properties.insert("taskbar_length_pct".into(), prefs.taskbar_length_pct.to_string());
+                    el.properties.insert("taskbar_height_px".into(), prefs.taskbar_height_px.to_string());
+                    el.properties.insert("taskbar_icon_size".into(), prefs.taskbar_icon_size.to_string());
                     self.dirty = true;
+                    self.save_pending = true;
+                }
+            }
+        }
+
+        fn upsert_element_enabled(&mut self, desktop_id: Id, screen_id: Id, kind: ElementKind, enabled: bool, prop: Option<(String, String)>) {
+            if let Some(surface) = self
+                .profile
+                .surfaces
+                .iter_mut()
+                .find(|s| s.desktop_id == desktop_id && s.screen_id == screen_id)
+            {
+                if let Some(el) = surface.elements.iter_mut().find(|e| std::mem::discriminant(&e.kind) == std::mem::discriminant(&kind)) {
+                    el.enabled = enabled;
+                    if let Some((k, v)) = prop {
+                        el.properties.insert(k, v);
+                    }
+                    self.dirty = true;
+                    self.save_pending = true;
                 }
             }
         }
 
         fn refresh_display(&mut self) {
-            self.prefs_by_desktop
-                .insert(self.selected_desktop_id, self.prefs.clone());
+            self.prefs_by_surface
+                .insert((self.selected_desktop_id, self.selected_screen_id), self.prefs.clone());
             let display = build_display(
                 &self.profile,
                 &self.snapshot,
                 self.selected_desktop_id,
                 self.selected_screen_id,
-                &self.prefs,
+                &self.prefs_by_surface,
                 &self.wallpaper_by_surface,
                 self.custom_panel,
                 self.header_panel,
@@ -1195,13 +1229,30 @@ mod windows_renderer {
         snapshot: &Snapshot,
         desktop_id: Id,
         screen_id: Id,
-        prefs: &ElementPrefs,
+        prefs_by_surface: &BTreeMap<(Id, Id), ElementPrefs>,
         wallpaper_by_surface: &BTreeMap<(Id, Id), String>,
         custom_panel: Option<CustomPanelState>,
         header_panel: Option<HeaderPanel>,
         system_wallpaper_path: Option<&str>,
         has_pending_changes: bool,
     ) -> PanelDisplay {
+        let prefs = prefs_by_surface.get(&(desktop_id, screen_id)).cloned().unwrap_or_default();
+        let screen_prefs = profile
+            .screens
+            .iter()
+            .map(|screen| (screen.id, prefs_by_surface.get(&(desktop_id, screen.id)).cloned().unwrap_or_default()))
+            .collect::<BTreeMap<_, _>>();
+        let screen_wallpapers = profile
+            .screens
+            .iter()
+            .map(|screen| {
+                let path = wallpaper_by_surface
+                    .get(&(desktop_id, screen.id))
+                    .cloned()
+                    .or_else(|| wallpaper_path_for_surface(profile, desktop_id, screen.id, system_wallpaper_path));
+                (screen.id, path)
+            })
+            .collect::<BTreeMap<_, _>>();
         let desktop_name = profile
             .desktops
             .iter()
@@ -1243,6 +1294,8 @@ mod windows_renderer {
             screen_id,
             screens: screen_infos_from_slice(&profile.screens),
             prefs: prefs.clone(),
+            screen_prefs,
+            screen_wallpapers,
             wallpaper_path,
             custom_panel,
             header_panel,
@@ -1255,11 +1308,31 @@ mod windows_renderer {
     fn preferences_for_surface(profile: &Profile, desktop_id: Id, screen_id: Id) -> ElementPrefs {
         let mut prefs = ElementPrefs::default();
         for element in profile.elements_for_surface(desktop_id, screen_id) {
-            if !element.enabled {
-                continue;
-            }
-            if let ElementKind::Taskbar { style } = element.kind {
-                prefs.taskbar_style = style;
+            match &element.kind {
+                ElementKind::Taskbar { style } => {
+                    prefs.taskbar_enabled = element.enabled;
+                    prefs.taskbar_style = style.clone();
+                    if let Some(v) = element.properties.get("taskbar_length_pct").and_then(|v| v.parse::<u32>().ok()) {
+                        prefs.taskbar_length_pct = v.clamp(35, 100);
+                    }
+                    if let Some(v) = element.properties.get("taskbar_height_px").and_then(|v| v.parse::<u32>().ok()) {
+                        prefs.taskbar_height_px = v.clamp(28, 64);
+                    }
+                    if let Some(v) = element.properties.get("taskbar_icon_size").and_then(|v| v.parse::<u32>().ok()) {
+                        prefs.taskbar_icon_size = v.clamp(14, 34);
+                    }
+                }
+                ElementKind::StartPanel => {
+                    prefs.start_enabled = element.enabled;
+                    prefs.start_compact = element.properties.get("start_compact").map(|v| v == "true").unwrap_or(prefs.start_compact);
+                }
+                ElementKind::Pills => {
+                    prefs.pills_enabled = element.enabled;
+                }
+                ElementKind::NotificationArea => {
+                    prefs.tray_enabled = element.enabled;
+                }
+                _ => {}
             }
         }
         prefs
@@ -1355,12 +1428,12 @@ mod windows_renderer {
             WM_PAINT => {
                 let mut paint = PAINTSTRUCT::default();
                 let hdc = unsafe { BeginPaint(hwnd, &mut paint) };
-                let state = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const WindowState;
+                let state = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowState;
                 if !state.is_null() {
                     let mut client = RECT::default();
                     unsafe {
                         let _ = GetClientRect(hwnd, &mut client);
-                        paint_panel(hdc, &*state, client);
+                        paint_panel(hdc, &mut *state, client);
                     }
                 }
                 unsafe {
@@ -1411,7 +1484,7 @@ mod windows_renderer {
         point
     }
 
-    unsafe fn paint_panel(hdc: HDC, state: &WindowState, client: RECT) {
+    unsafe fn paint_panel(hdc: HDC, state: &mut WindowState, client: RECT) {
         let display = &state.display;
         let width = (client.right - client.left).max(1) as u32;
         let height = (client.bottom - client.top).max(1) as u32;
@@ -1568,6 +1641,7 @@ mod windows_renderer {
             let monitors = compute_side_by_side_monitors(
                 layout.preview_area,
                 &display.screens,
+                &display.screen_prefs,
                 &display.prefs,
             );
             for (screen_id, rects) in &monitors {
@@ -1595,11 +1669,22 @@ mod windows_renderer {
                     if selected { ACCENT } else { TEXT_MUTED },
                 );
 
-                // Fond d'écran réel (cache WIC)
-                if let Some(bmp) = state.wallpaper_bitmap {
-                    paint_cached_bitmap(hdc, mon, bmp, state.wallpaper_size);
-                } else {
-                    fill(hdc, mon, Rgba(24, 34, 52, 255));
+                // Fond d'écran réel (cache WIC) par écran/bureau
+                let wp_path = display.screen_wallpapers.get(screen_id).cloned().flatten();
+                let mut painted = false;
+                if let Some(path) = wp_path {
+                    ensure_wallpaper_cached(&mut state.wallpaper_cache, &path);
+                    if let Some((bmp, size)) = state.wallpaper_cache.get(&path).copied() {
+                        paint_cached_bitmap(hdc, mon, bmp, size);
+                        painted = true;
+                    }
+                }
+                if !painted {
+                    if let Some(bmp) = state.wallpaper_bitmap {
+                        paint_cached_bitmap(hdc, mon, bmp, state.wallpaper_size);
+                    } else {
+                        fill(hdc, mon, Rgba(24, 34, 52, 255));
+                    }
                 }
 
                 // Contour du moniteur
@@ -1617,7 +1702,8 @@ mod windows_renderer {
                     );
                 }
 
-                paint_monitor_zones(hdc, state, rects);
+                let prefs = display.screen_prefs.get(screen_id).unwrap_or(&display.prefs);
+                paint_monitor_zones(hdc, state, rects, prefs);
             }
 
             // Petit panneau flottant header (à définir)
@@ -1666,75 +1752,27 @@ mod windows_renderer {
         }
     }
 
-    unsafe fn paint_monitor_zones(hdc: HDC, state: &WindowState, rects: &MonitorPreviewRects) {
-        let prefs = &state.display.prefs;
+    unsafe fn paint_monitor_zones(hdc: HDC, state: &WindowState, rects: &MonitorPreviewRects, prefs: &ElementPrefs) {
         unsafe {
+            let disabled_fill = Rgba(20, 24, 32, 120);
+            let disabled_border = Rgba(60, 66, 78, 160);
+            let disabled_text = Rgba(130, 136, 150, 180);
+
             // Start pill
-            rounded_fill_border(
-                hdc,
-                rects.start,
-                Rgba(18, 22, 30, 240),
-                Rgba(71, 85, 105, 255),
-                8,
-            );
+            let start_fill = if prefs.start_enabled { Rgba(18, 22, 30, 240) } else { disabled_fill };
+            let start_border = if prefs.start_enabled { Rgba(71, 85, 105, 255) } else { disabled_border };
+            rounded_fill_border(hdc, rects.start, start_fill, start_border, 8);
             let cx = rects.start.x
-                + if prefs.start_compact {
-                    rects.start.width as i32 / 2
-                } else {
-                    16
-                };
+                + if prefs.start_compact { rects.start.width as i32 / 2 } else { 16 };
             let cy = rects.start.y + rects.start.height as i32 / 2;
             let tile = (rects.start.height as i32 / 7).clamp(3, 5);
-            let win_blue = Rgba(0, 164, 239, 255);
-            fill(
-                hdc,
-                Rect {
-                    x: cx - tile - 1,
-                    y: cy - tile - 1,
-                    width: tile as u32,
-                    height: tile as u32,
-                },
-                win_blue,
-            );
-            fill(
-                hdc,
-                Rect {
-                    x: cx + 1,
-                    y: cy - tile - 1,
-                    width: tile as u32,
-                    height: tile as u32,
-                },
-                win_blue,
-            );
-            fill(
-                hdc,
-                Rect {
-                    x: cx - tile - 1,
-                    y: cy + 1,
-                    width: tile as u32,
-                    height: tile as u32,
-                },
-                win_blue,
-            );
-            fill(
-                hdc,
-                Rect {
-                    x: cx + 1,
-                    y: cy + 1,
-                    width: tile as u32,
-                    height: tile as u32,
-                },
-                win_blue,
-            );
+            let win_blue = if prefs.start_enabled { Rgba(0, 164, 239, 255) } else { Rgba(90, 110, 130, 160) };
+            for (dx, dy) in [(-tile - 1, -tile - 1), (1, -tile - 1), (-tile - 1, 1), (1, 1)] {
+                fill(hdc, Rect { x: cx + dx, y: cy + dy, width: tile as u32, height: tile as u32 }, win_blue);
+            }
             if !prefs.start_compact {
                 let _ = SelectObject(hdc, HGDIOBJ(state.font_small.0));
-                draw_text(
-                    hdc,
-                    rects.start.x + 28,
-                    rects.start.y + (rects.start.height as i32 - 14) / 2,
-                    "Start",
-                    TEXT_PRIMARY,
-                );
+                draw_text(hdc, rects.start.x + 28, rects.start.y + (rects.start.height as i32 - 14) / 2, if prefs.start_enabled { "Start" } else { "Start (off)" }, if prefs.start_enabled { TEXT_PRIMARY } else { disabled_text });
             }
 
             // Taskbar dock
@@ -1743,139 +1781,55 @@ mod windows_renderer {
                 TaskbarStyle::Dock => 8,
                 TaskbarStyle::Pill | TaskbarStyle::NotchedPill => (rects.taskbar.height / 2) as i32,
             };
-            rounded_fill_border(
-                hdc,
-                rects.taskbar,
-                Rgba(18, 22, 30, 240),
-                Rgba(71, 85, 105, 255),
-                tb_radius,
-            );
+            rounded_fill_border(hdc, rects.taskbar, if prefs.taskbar_enabled { Rgba(18, 22, 30, 240) } else { disabled_fill }, if prefs.taskbar_enabled { Rgba(71, 85, 105, 255) } else { disabled_border }, tb_radius);
             let cfg_w = 42u32.min(rects.taskbar.width / 3);
-            let cfg_rect = Rect {
-                x: rects.taskbar.x + 5,
-                y: rects.taskbar.y + 5,
-                width: cfg_w,
-                height: rects.taskbar.height.saturating_sub(10).max(12),
-            };
-            rounded_fill(hdc, cfg_rect, Rgba(51, 80, 106, 255), 5);
+            let cfg_rect = Rect { x: rects.taskbar.x + 5, y: rects.taskbar.y + 5, width: cfg_w, height: rects.taskbar.height.saturating_sub(10).max(12) };
+            rounded_fill(hdc, cfg_rect, if prefs.taskbar_enabled { Rgba(51, 80, 106, 255) } else { Rgba(45, 50, 60, 160) }, 5);
             let _ = SelectObject(hdc, HGDIOBJ(state.font_small.0));
-            draw_text(
-                hdc,
-                cfg_rect.x + 4,
-                cfg_rect.y + (cfg_rect.height as i32 - 13) / 2,
-                "Cfg",
-                TEXT_PRIMARY,
-            );
-
-            let icon_sz = prefs
-                .taskbar_icon_size
-                .min(rects.taskbar.height.saturating_sub(10))
-                .max(10);
+            draw_text(hdc, cfg_rect.x + 4, cfg_rect.y + (cfg_rect.height as i32 - 13) / 2, "Cfg", if prefs.taskbar_enabled { TEXT_PRIMARY } else { disabled_text });
+            let icon_sz = prefs.taskbar_icon_size.min(rects.taskbar.height.saturating_sub(10)).max(10);
             let mut ix = cfg_rect.x + cfg_rect.width as i32 + 7;
-            let colors = [
-                Rgba(250, 204, 21, 255),
-                Rgba(59, 130, 246, 255),
-                Rgba(56, 189, 248, 255),
-                Rgba(168, 85, 247, 255),
-            ];
+            let colors = [Rgba(250, 204, 21, 255), Rgba(59, 130, 246, 255), Rgba(56, 189, 248, 255), Rgba(168, 85, 247, 255)];
             for (idx, col) in colors.iter().enumerate() {
-                if ix + icon_sz as i32 > rects.taskbar.x + rects.taskbar.width as i32 - 6 {
-                    break;
-                }
-                let ir = Rect {
-                    x: ix,
-                    y: rects.taskbar.y + (rects.taskbar.height as i32 - icon_sz as i32) / 2,
-                    width: icon_sz,
-                    height: icon_sz,
-                };
-                rounded_fill(hdc, ir, *col, 4);
+                if ix + icon_sz as i32 > rects.taskbar.x + rects.taskbar.width as i32 - 6 { break; }
+                let ir = Rect { x: ix, y: rects.taskbar.y + (rects.taskbar.height as i32 - icon_sz as i32) / 2, width: icon_sz, height: icon_sz };
+                let c = if prefs.taskbar_enabled { *col } else { Rgba(90, 96, 110, 140) };
+                rounded_fill(hdc, ir, c, 4);
                 if idx == 0 {
-                    fill(
-                        hdc,
-                        Rect {
-                            x: ir.x + 3,
-                            y: rects.taskbar.y + rects.taskbar.height as i32 - 3,
-                            width: icon_sz.saturating_sub(6),
-                            height: 2,
-                        },
-                        ACCENT,
-                    );
+                    fill(hdc, Rect { x: ir.x + 3, y: rects.taskbar.y + rects.taskbar.height as i32 - 3, width: icon_sz.saturating_sub(6), height: 2 }, if prefs.taskbar_enabled { ACCENT } else { disabled_border });
                 }
                 ix += icon_sz as i32 + 6;
             }
+            if !prefs.taskbar_enabled {
+                draw_text(hdc, rects.taskbar.x + rects.taskbar.width as i32 / 2 - 10, rects.taskbar.y + (rects.taskbar.height as i32 - 13) / 2, "off", disabled_text);
+            }
 
             // Pills
-            rounded_fill_border(
-                hdc,
-                rects.pills,
-                Rgba(48, 42, 62, 240),
-                Rgba(100, 90, 128, 255),
-                8,
-            );
+            rounded_fill_border(hdc, rects.pills, if prefs.pills_enabled { Rgba(48, 42, 62, 240) } else { disabled_fill }, if prefs.pills_enabled { Rgba(100, 90, 128, 255) } else { disabled_border }, 8);
             let mut pill_items = Vec::new();
-            if prefs.pill_weather {
-                pill_items.push("18°");
-            }
-            if prefs.pill_media {
-                pill_items.push("♪");
-            }
-            if prefs.pill_stats {
-                pill_items.push("CPU");
-            }
-            if prefs.pill_network {
-                pill_items.push("WiFi");
-            }
-            let pill_label = if pill_items.is_empty() {
-                "Pills".to_string()
-            } else {
-                pill_items.join(" · ")
-            };
-            draw_text(
-                hdc,
-                rects.pills.x + 7,
-                rects.pills.y + (rects.pills.height as i32 - 13) / 2,
-                &truncate_label(&pill_label, 14),
-                TEXT_PRIMARY,
-            );
+            if prefs.pill_weather { pill_items.push("18°"); }
+            if prefs.pill_media { pill_items.push("♪"); }
+            if prefs.pill_stats { pill_items.push("CPU"); }
+            if prefs.pill_network { pill_items.push("WiFi"); }
+            let pill_label = if !prefs.pills_enabled { "Pills (off)".to_string() } else if pill_items.is_empty() { "Pills".to_string() } else { pill_items.join(" · ") };
+            draw_text(hdc, rects.pills.x + 7, rects.pills.y + (rects.pills.height as i32 - 13) / 2, &truncate_label(&pill_label, 14), if prefs.pills_enabled { TEXT_PRIMARY } else { disabled_text });
 
             // Tray
-            rounded_fill_border(
-                hdc,
-                rects.tray,
-                Rgba(34, 52, 44, 240),
-                Rgba(74, 110, 94, 255),
-                8,
-            );
+            rounded_fill_border(hdc, rects.tray, if prefs.tray_enabled { Rgba(34, 52, 44, 240) } else { disabled_fill }, if prefs.tray_enabled { Rgba(74, 110, 94, 255) } else { disabled_border }, 8);
             let mut tray_parts = Vec::new();
-            if prefs.tray_hidden_zone {
-                tray_parts.push("^");
-            }
-            if prefs.tray_show_time {
-                tray_parts.push(if prefs.tray_24h { "14:55" } else { "2:55P" });
-            }
-            if prefs.tray_show_date {
-                tray_parts.push("29/12");
-            }
-            let tray_label = if tray_parts.is_empty() {
-                "Tray".to_string()
-            } else {
-                tray_parts.join(" ")
-            };
-            draw_text(
-                hdc,
-                rects.tray.x + 7,
-                rects.tray.y + (rects.tray.height as i32 - 13) / 2,
-                &truncate_label(&tray_label, 14),
-                TEXT_PRIMARY,
-            );
+            if prefs.tray_hidden_zone { tray_parts.push("^"); }
+            if prefs.tray_show_time { tray_parts.push(if prefs.tray_24h { "14:55" } else { "2:55P" }); }
+            if prefs.tray_show_date { tray_parts.push("29/12"); }
+            let tray_label = if !prefs.tray_enabled { "Tray (off)".to_string() } else if tray_parts.is_empty() { "Tray".to_string() } else { tray_parts.join(" ") };
+            draw_text(hdc, rects.tray.x + 7, rects.tray.y + (rects.tray.height as i32 - 13) / 2, &truncate_label(&tray_label, 14), if prefs.tray_enabled { TEXT_PRIMARY } else { disabled_text });
         }
     }
 
     fn custom_panel_height(panel: &CustomPanelState) -> u32 {
         match panel.target {
-            CustomTarget::Start => 96,
+            CustomTarget::Start => 124,
             CustomTarget::Wallpaper => 148,
-            _ => 176,
+            _ => 196,
         }
     }
 
@@ -1920,6 +1874,7 @@ mod windows_renderer {
             let on_off = |enabled: bool| if enabled { "ON" } else { "OFF" };
             let rows: Vec<String> = match panel.target {
                 CustomTarget::Taskbar => vec![
+                    format!("Taskbar custom (ce bureau) : {}", on_off(prefs.taskbar_enabled)),
                     format!("Forme : {}", taskbar_style_name(&prefs.taskbar_style)),
                     format!("Longueur : {}%   [- / +]", prefs.taskbar_length_pct),
                     format!("Hauteur : {}px    [- / +]", prefs.taskbar_height_px),
@@ -1927,6 +1882,7 @@ mod windows_renderer {
                     "Fermer".into(),
                 ],
                 CustomTarget::Tray => vec![
+                    format!("Tray custom (ce bureau) : {}", on_off(prefs.tray_enabled)),
                     format!("Afficher date : {}", on_off(prefs.tray_show_date)),
                     format!("Afficher heure : {}", on_off(prefs.tray_show_time)),
                     format!("Format : {}", if prefs.tray_24h { "24h" } else { "12h" }),
@@ -1934,6 +1890,7 @@ mod windows_renderer {
                     "Fermer".into(),
                 ],
                 CustomTarget::Pills => vec![
+                    format!("Pills custom (ce bureau) : {}", on_off(prefs.pills_enabled)),
                     format!("Widget Météo : {}", on_off(prefs.pill_weather)),
                     format!("Widget Média : {}", on_off(prefs.pill_media)),
                     format!("Widget CPU/RAM : {}", on_off(prefs.pill_stats)),
@@ -1941,6 +1898,7 @@ mod windows_renderer {
                     "Fermer".into(),
                 ],
                 CustomTarget::Start => vec![
+                    format!("Start custom (ce bureau) : {}", on_off(prefs.start_enabled)),
                     format!("Mode : {}", if prefs.start_compact { "Icône Win11" } else { "Complet" }),
                     "Fermer".into(),
                 ],
@@ -2364,10 +2322,12 @@ mod windows_renderer {
                     height: 1200,
                 },
             ];
+            let fallback = ElementPrefs::default();
             let monitors = compute_side_by_side_monitors(
                 layout.preview_area,
                 &screens,
-                &ElementPrefs::default(),
+                &BTreeMap::new(),
+                &fallback,
             );
 
             assert!(monitors.iter().all(|(_, rects)| {
