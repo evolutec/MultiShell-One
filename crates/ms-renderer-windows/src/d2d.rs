@@ -102,8 +102,6 @@ impl D2dPreviewCanvas {
     pub fn render(&self, scene: &PreviewRenderScene) -> Result<(), D2dError> {
         unsafe {
             self.target.BeginDraw();
-            let clear = color(Rgba(11, 17, 32, 255));
-            self.target.Clear(Some(&clear));
             for command in &scene.commands {
                 self.draw_command(command).map_err(D2dError::Target)?;
             }
@@ -113,11 +111,7 @@ impl D2dPreviewCanvas {
 
     unsafe fn draw_command(&self, command: &PreviewDrawCommand) -> windows::core::Result<()> {
         match command {
-            PreviewDrawCommand::Wallpaper {
-                bounds, fallback, ..
-            } => {
-                self.fill_rect(*bounds, *fallback, 0.0)?;
-            }
+            PreviewDrawCommand::Wallpaper { .. } => {}
             PreviewDrawCommand::Taskbar { bounds, style, .. } => {
                 let radius = match style {
                     TaskbarStyle::FullWidth | TaskbarStyle::Classic => 0.0,
