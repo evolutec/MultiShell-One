@@ -1,7 +1,9 @@
 //! Contrats UI indépendants du toolkit : preview non destructif et navigation Settings.
 
 use ms_core::{Element, ElementKind, Id, Profile, Rect, Screen, Snapshot, TaskbarStyle};
-use ms_platform_windows::{TaskbarLayout, plan_taskbar_layout};
+use ms_platform_windows::{
+    TaskbarLayout, TaskbarVisualGeometry, plan_taskbar_layout, plan_taskbar_visual_geometry,
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -157,6 +159,20 @@ pub struct PreviewVisualElement {
 pub struct Rgba(pub u8, pub u8, pub u8, pub u8);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreviewTaskbarIcon {
+    pub label: String,
+    pub pinned: bool,
+    pub running: bool,
+    pub active: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreviewPillItem {
+    pub label: String,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PreviewDrawCommand {
     Wallpaper {
         screen_id: Id,
@@ -168,6 +184,28 @@ pub enum PreviewDrawCommand {
         screen_id: Id,
         bounds: Rect,
         style: TaskbarStyle,
+        geometry: TaskbarVisualGeometry,
+        icons: Vec<PreviewTaskbarIcon>,
+    },
+    Start {
+        screen_id: Id,
+        bounds: Rect,
+        enabled: bool,
+        compact: bool,
+    },
+    Pills {
+        screen_id: Id,
+        bounds: Rect,
+        enabled: bool,
+        items: Vec<PreviewPillItem>,
+    },
+    Tray {
+        screen_id: Id,
+        bounds: Rect,
+        enabled: bool,
+        show_time: bool,
+        show_date: bool,
+        hidden_zone: bool,
     },
     SurfaceZone {
         screen_id: Id,
@@ -198,6 +236,7 @@ pub struct PreviewModel {
     pub selection: Option<SelectionPath>,
     pub selected_visual: Option<(Id, PreviewVisualKind)>,
     pub show_unsupported: bool,
+    pub taskbar_icons: Vec<PreviewTaskbarIcon>,
 }
 
 impl PreviewModel {
@@ -229,6 +268,10 @@ impl PreviewModel {
         self.selection = Some(path);
     }
 
+    pub fn set_taskbar_icons(&mut self, icons: Vec<PreviewTaskbarIcon>) {
+        self.taskbar_icons = icons;
+    }
+
     pub fn render_scene(
         &self,
         profile: &Profile,
@@ -253,14 +296,75 @@ impl PreviewModel {
                         fallback: Rgba(27, 35, 52, 255),
                     });
                 }
-                PreviewVisualKind::Taskbar => commands.push(PreviewDrawCommand::Taskbar {
-                    screen_id: visual.screen_id,
-                    bounds: visual.bounds,
-                    style: visual
+                PreviewVisualKind::Taskbar => {
+                    let style = visual
                         .taskbar_style
                         .clone()
-                        .unwrap_or(TaskbarStyle::FullWidth),
+                        .unwrap_or(TaskbarStyle::FullWidth);
+                    commands.push(PreviewDrawCommand::Taskbar {
+                        screen_id: visual.screen_id,
+                        bounds: visual.bounds,
+                        geometry: preview_taskbar_geometry(
+                            profile,
+                            preview.desktop_id,
+                            visual.screen_id,
+                            visual.bounds,
+                            style.clone(),
+                        ),
+                        style,
+                        icons: self.taskbar_icons.clone(),
+                    });
+                }
+                PreviewVisualKind::Start => {
+                    let element = configured_element(
+                        profile,
+                        preview.desktop_id,
+                        visual.screen_id,
+                        visual.configured_element_id,
+                    );
+                    commands.push(PreviewDrawCommand::Start {
+                        screen_id: visual.screen_id,
+                        bounds: visual.bounds,
+                        enabled: element.as_ref().is_some_and(|element| element.enabled),
+                        compact: element
+                            .as_ref()
+                            .and_then(|element| element.properties.get("start_compact"))
+                            .is_some_and(|value| value == "true"),
+                    });
+                }
+                PreviewVisualKind::Pills => commands.push(PreviewDrawCommand::Pills {
+                    screen_id: visual.screen_id,
+                    bounds: visual.bounds,
+                    enabled: configured_element(
+                        profile,
+                        preview.desktop_id,
+                        visual.screen_id,
+                        visual.configured_element_id,
+                    )
+                    .is_some_and(|element| element.enabled),
+                    items: pill_items(
+                        profile,
+                        preview.desktop_id,
+                        visual.screen_id,
+                        visual.configured_element_id,
+                    ),
                 }),
+                PreviewVisualKind::NotificationArea => {
+                    let element = configured_element(
+                        profile,
+                        preview.desktop_id,
+                        visual.screen_id,
+                        visual.configured_element_id,
+                    );
+                    commands.push(PreviewDrawCommand::Tray {
+                        screen_id: visual.screen_id,
+                        bounds: visual.bounds,
+                        enabled: element.as_ref().is_some_and(|element| element.enabled),
+                        show_time: property_bool(element.as_ref(), "tray_show_time", true),
+                        show_date: property_bool(element.as_ref(), "tray_show_date", true),
+                        hidden_zone: property_bool(element.as_ref(), "tray_hidden_zone", true),
+                    });
+                }
                 kind => commands.push(PreviewDrawCommand::SurfaceZone {
                     screen_id: visual.screen_id,
                     kind,
@@ -551,6 +655,76 @@ impl PreviewModel {
             .find(|element| element.bounds.contains(x, y))
             .cloned()
     }
+}
+
+fn configured_element(
+    profile: &Profile,
+    desktop_id: Id,
+    screen_id: Id,
+    element_id: Option<Id>,
+) -> Option<Element> {
+    let element_id = element_id?;
+    profile
+        .elements_for_surface(desktop_id, screen_id)
+        .into_iter()
+        .find(|element| element.id == element_id)
+}
+
+fn property_bool(element: Option<&Element>, name: &str, default: bool) -> bool {
+    element
+        .and_then(|element| element.properties.get(name))
+        .and_then(|value| value.parse::<bool>().ok())
+        .unwrap_or(default)
+}
+
+fn pill_items(
+    profile: &Profile,
+    desktop_id: Id,
+    screen_id: Id,
+    element_id: Option<Id>,
+) -> Vec<PreviewPillItem> {
+    let Some(element) = configured_element(profile, desktop_id, screen_id, element_id) else {
+        return Vec::new();
+    };
+    [
+        ("Météo", "pill_weather"),
+        ("Média", "pill_media"),
+        ("CPU/RAM", "pill_stats"),
+        ("WiFi", "pill_network"),
+    ]
+    .into_iter()
+    .filter_map(|(label, property)| {
+        element
+            .properties
+            .get(property)
+            .and_then(|value| value.parse::<bool>().ok())
+            .map(|enabled| PreviewPillItem {
+                label: label.to_string(),
+                enabled,
+            })
+    })
+    .collect()
+}
+
+fn preview_taskbar_geometry(
+    profile: &Profile,
+    desktop_id: Id,
+    screen_id: Id,
+    bounds: Rect,
+    style: TaskbarStyle,
+) -> TaskbarVisualGeometry {
+    let preview_screen = Screen {
+        id: screen_id,
+        device_path: String::new(),
+        edid_fingerprint: None,
+        name: "Preview".to_string(),
+        bounds,
+        work_area: bounds,
+        dpi: 96,
+        primary: false,
+    };
+    let layout: TaskbarLayout = plan_taskbar_layout(&preview_screen, style);
+    plan_taskbar_visual_geometry(profile, desktop_id, screen_id, layout, 0)
 }
 
 fn configured_property(

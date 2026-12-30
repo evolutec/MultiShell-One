@@ -672,10 +672,9 @@ impl SettingsDocument {
             .elements
             .iter()
             .any(|element| element.id == element_id)
+            && let Some(inherited) = inherited
         {
-            if let Some(inherited) = inherited {
-                surface.elements.push(inherited);
-            }
+            surface.elements.push(inherited);
         }
         surface
             .elements
