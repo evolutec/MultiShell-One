@@ -2,7 +2,8 @@
 
 use ms_core::{Element, ElementKind, Id, Profile, Rect, Screen, Snapshot, TaskbarStyle};
 use ms_platform_windows::{
-    TaskbarLayout, TaskbarVisualGeometry, plan_taskbar_layout, plan_taskbar_visual_geometry,
+    TaskbarIconSlot, TaskbarLayer, TaskbarLayerKind, TaskbarLayout, TaskbarVisualGeometry,
+    plan_taskbar_layout,
 };
 use serde::{Deserialize, Serialize};
 
@@ -483,25 +484,42 @@ impl PreviewModel {
                     .map(|element| element.id)
             };
             let bounds = frame.canvas_bounds;
-            let taskbar_height = (bounds.height / 10).max(24).min(bounds.height.max(1));
-            let taskbar_width = (bounds.width * 3 / 5).max(1).min(bounds.width.max(1));
-            let taskbar = Rect {
-                x: bounds.x + bounds.width as i32 / 5,
-                y: bounds.y + bounds.height as i32 - taskbar_height as i32,
-                width: taskbar_width,
-                height: taskbar_height,
+            let scale = frame.scale.max(0.01);
+            let px = |value: f32| (value * scale).round() as i32;
+            let zone_height = px(48.0).max(14).min(bounds.height.max(1) as i32) as u32;
+            let zone_y = bounds.y + bounds.height as i32 - zone_height as i32 - px(4.0).max(0);
+            let margin = px(12.0).max(2);
+            let gap = px(10.0).max(2);
+            let start_width = px(56.0).max(12).min(bounds.width.max(1) as i32) as u32;
+            let tray_width = px(116.0).max(24).min(bounds.width.max(1) as i32) as u32;
+            let pills_width = px(96.0).max(20).min(bounds.width.max(1) as i32) as u32;
+            let start = Rect {
+                x: bounds.x + margin,
+                y: zone_y,
+                width: start_width,
+                height: zone_height,
+            };
+            let tray = Rect {
+                x: (bounds.x + bounds.width as i32 - margin - tray_width as i32).max(bounds.x),
+                y: zone_y,
+                width: tray_width,
+                height: zone_height,
             };
             let pill = Rect {
-                x: taskbar.x + taskbar.width as i32 / 3,
-                y: taskbar.y + 4,
-                width: (taskbar.width / 3).max(1),
-                height: taskbar.height.saturating_sub(8).max(1),
+                x: (tray.x - gap - pills_width as i32).max(bounds.x),
+                y: zone_y,
+                width: pills_width,
+                height: zone_height,
             };
-            let notification = Rect {
-                x: taskbar.x + taskbar.width as i32 - taskbar.width as i32 / 4,
-                y: taskbar.y + 4,
-                width: (taskbar.width / 4).max(1),
-                height: taskbar.height.saturating_sub(8).max(1),
+            let min_x = start.x + start.width as i32 + gap;
+            let max_x = pill.x - gap;
+            let available = (max_x - min_x).max(px(60.0).max(20));
+            let taskbar_width = px(240.0).clamp(px(60.0).max(20), available.max(px(60.0).max(20)));
+            let taskbar = Rect {
+                x: min_x + (available - taskbar_width) / 2,
+                y: zone_y,
+                width: taskbar_width as u32,
+                height: zone_height,
             };
             elements.extend([
                 PreviewVisualElement {
@@ -514,12 +532,7 @@ impl PreviewModel {
                 PreviewVisualElement {
                     screen_id: frame.screen_id,
                     kind: PreviewVisualKind::Start,
-                    bounds: Rect {
-                        x: bounds.x + 16,
-                        y: taskbar.y + 4,
-                        width: 28.min(bounds.width.max(1)),
-                        height: taskbar.height.saturating_sub(8).max(1),
-                    },
+                    bounds: start,
                     configured_element_id: find_id(|kind| matches!(kind, ElementKind::StartPanel)),
                     taskbar_style: None,
                 },
@@ -527,10 +540,10 @@ impl PreviewModel {
                     screen_id: frame.screen_id,
                     kind: PreviewVisualKind::Apps,
                     bounds: Rect {
-                        x: taskbar.x + 12,
-                        y: taskbar.y + 4,
-                        width: (taskbar.width / 4).max(1),
-                        height: taskbar.height.saturating_sub(8).max(1),
+                        x: taskbar.x + px(12.0).max(4),
+                        y: taskbar.y + px(5.0).max(2),
+                        width: (taskbar.width / 3).max(1),
+                        height: taskbar.height.saturating_sub(px(10.0).max(4) as u32).max(1),
                     },
                     configured_element_id: find_id(|kind| matches!(kind, ElementKind::PluginApp)),
                     taskbar_style: None,
@@ -563,7 +576,7 @@ impl PreviewModel {
                 PreviewVisualElement {
                     screen_id: frame.screen_id,
                     kind: PreviewVisualKind::NotificationArea,
-                    bounds: notification,
+                    bounds: tray,
                     configured_element_id: find_id(|kind| {
                         matches!(kind, ElementKind::NotificationArea)
                     }),
@@ -585,10 +598,10 @@ impl PreviewModel {
                     screen_id: frame.screen_id,
                     kind: PreviewVisualKind::Clock,
                     bounds: Rect {
-                        x: notification.x + notification.width as i32 / 2,
-                        y: notification.y,
-                        width: (notification.width / 2).max(1),
-                        height: notification.height.max(1),
+                        x: tray.x + tray.width as i32 / 2,
+                        y: tray.y,
+                        width: (tray.width / 2).max(1),
+                        height: tray.height.max(1),
                     },
                     configured_element_id: None,
                     taskbar_style: None,
@@ -707,24 +720,71 @@ fn pill_items(
 }
 
 fn preview_taskbar_geometry(
-    profile: &Profile,
-    desktop_id: Id,
-    screen_id: Id,
+    _profile: &Profile,
+    _desktop_id: Id,
+    _screen_id: Id,
     bounds: Rect,
     style: TaskbarStyle,
 ) -> TaskbarVisualGeometry {
-    let preview_screen = Screen {
-        id: screen_id,
-        device_path: String::new(),
-        edid_fingerprint: None,
-        name: "Preview".to_string(),
-        bounds,
-        work_area: bounds,
-        dpi: 96,
-        primary: false,
+    let radius = match style {
+        TaskbarStyle::FullWidth | TaskbarStyle::Classic => 0,
+        TaskbarStyle::Dock => 8,
+        TaskbarStyle::Pill | TaskbarStyle::NotchedPill => (bounds.height / 2) as u32,
     };
-    let layout: TaskbarLayout = plan_taskbar_layout(&preview_screen, style);
-    plan_taskbar_visual_geometry(profile, desktop_id, screen_id, layout, 0)
+    let layout = TaskbarLayout {
+        reservation: bounds,
+        visual: bounds,
+        corner_radius: radius,
+        notched: matches!(style, TaskbarStyle::NotchedPill),
+    };
+    let pad = (bounds.height / 9).max(3) as i32;
+    let inner_height = bounds.height.saturating_sub(pad as u32 * 2).max(1);
+    let config_width = ((bounds.width as f32 * 0.3).round() as u32)
+        .max(20)
+        .min(bounds.width.saturating_sub(2).max(1));
+    let config = TaskbarLayer {
+        kind: TaskbarLayerKind::Customization,
+        bounds: Rect {
+            x: bounds.x + pad,
+            y: bounds.y + pad,
+            width: config_width,
+            height: inner_height,
+        },
+    };
+    let apps_x = bounds.x + pad + config_width as i32 + pad;
+    let apps_width = (bounds.x + bounds.width as i32 - pad - apps_x).max(8) as u32;
+    let apps = TaskbarLayer {
+        kind: TaskbarLayerKind::PinnedApp,
+        bounds: Rect {
+            x: apps_x,
+            y: bounds.y + pad,
+            width: apps_width,
+            height: inner_height,
+        },
+    };
+    let slot_width = inner_height + 2;
+    let gap = 2i32;
+    let mut icon_slots = Vec::new();
+    let mut slot_x = apps_x + gap;
+    let mut index = 0usize;
+    while index < 5 && slot_x + slot_width as i32 <= apps_x + apps_width as i32 - gap {
+        icon_slots.push(TaskbarIconSlot {
+            index,
+            bounds: Rect {
+                x: slot_x,
+                y: bounds.y + pad,
+                width: slot_width,
+                height: inner_height,
+            },
+        });
+        slot_x += slot_width as i32 + gap;
+        index += 1;
+    }
+    TaskbarVisualGeometry {
+        layout,
+        layers: vec![config, apps],
+        icon_slots,
+    }
 }
 
 fn configured_property(

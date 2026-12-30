@@ -31,17 +31,20 @@ mod windows_renderer {
     use ms_core::{
         Element, ElementKind, Id, Profile, Rect, Screen, Snapshot, SurfaceConfig, TaskbarStyle,
     };
-    use ms_ui::{PreviewModel, PreviewRenderScene, Rgba, SettingsNavigation};
+    use ms_ui::{
+        PreviewDrawCommand, PreviewModel, PreviewRenderScene, Rgba, SettingsNavigation,
+    };
     use std::collections::BTreeMap;
     use windows::Win32::Foundation::{
         COLORREF, GENERIC_READ, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
     };
     use windows::Win32::Graphics::Gdi::{
         BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, CreateCompatibleDC, CreateDIBSection,
-        CreateFontW, CreatePen, CreateSolidBrush, DIB_RGB_COLORS, DeleteDC, DeleteObject, EndPaint,
-        FillRect, FrameRect, HALFTONE, HBITMAP, HDC, HFONT, HGDIOBJ, InvalidateRect, PAINTSTRUCT,
-        PS_SOLID, RoundRect, SRCCOPY, SelectObject, SetBkMode, SetStretchBltMode, SetTextColor,
-        StretchBlt, TRANSPARENT, TextOutW, UpdateWindow,
+        CreateFontW, CreatePen, CreateRoundRectRgn, CreateSolidBrush, DIB_RGB_COLORS, DeleteDC,
+        DeleteObject, EndPaint, FillRect, FrameRect, HALFTONE, HBITMAP, HDC, HFONT, HGDIOBJ,
+        InvalidateRect, PAINTSTRUCT, PS_SOLID, RoundRect, SRCCOPY, SelectObject, SetBkMode,
+        SetStretchBltMode, SetTextColor, SetWindowRgn, StretchBlt, TRANSPARENT, TextOutW,
+        UpdateWindow,
     };
     use windows::Win32::Graphics::Imaging::{
         CLSID_WICImagingFactory, GUID_WICPixelFormat32bppBGRA, IWICBitmapSource,
@@ -262,10 +265,24 @@ mod windows_renderer {
         last_use: u64,
     }
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum PreviewElementKind {
+        Start,
+        Taskbar,
+        Pills,
+        Tray,
+    }
+
+    struct PreviewElementState {
+        canvas: Option<super::D2dPreviewCanvas>,
+        scene: PreviewRenderScene,
+        origin_x: i32,
+        origin_y: i32,
+    }
+
     struct WindowState {
         display: PanelDisplay,
-        preview_hwnd: HWND,
-        d2d_canvas: Option<super::D2dPreviewCanvas>,
+        preview_elements: Vec<(PreviewElementKind, Id, HWND)>,
         wallpaper_path: Option<String>,
         click: Option<(i32, i32)>,
         right_click: Option<(i32, i32)>,
@@ -328,7 +345,7 @@ mod windows_renderer {
                     WINDOW_EX_STYLE(0),
                     PCWSTR(CLASS_NAME.as_ptr()),
                     PCWSTR(WINDOW_TITLE.as_ptr()),
-                    WS_OVERLAPPEDWINDOW,
+                    WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
                     0,
                     0,
                     width.max(1) as i32,
@@ -374,30 +391,9 @@ mod windows_renderer {
                 prune_wallpaper_cache(&mut wallpaper_cache, &needed);
             }
 
-            let preview = PanelLayout::new_with_bottom_reserve(width, height, 0).preview_area;
-            let preview_hwnd = unsafe {
-                CreateWindowExW(
-                    WINDOW_EX_STYLE(0x00000020),
-                    PCWSTR(PREVIEW_CLASS.as_ptr()),
-                    PCWSTR([0u16].as_ptr()),
-                    WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
-                    preview.x,
-                    preview.y,
-                    preview.width as i32,
-                    preview.height as i32,
-                    Some(hwnd),
-                    None,
-                    None,
-                    None,
-                )
-            }
-            .map_err(|error| RendererError::Win32(error.code().0 as u32))?;
-            let d2d_canvas =
-                super::D2dPreviewCanvas::create(preview_hwnd, preview.width, preview.height).ok();
             let state = Box::new(WindowState {
                 display,
-                preview_hwnd,
-                d2d_canvas,
+                preview_elements: Vec::new(),
                 wallpaper_path,
                 click: None,
                 right_click: None,
@@ -479,27 +475,7 @@ mod windows_renderer {
                 prune_wallpaper_cache(&mut (*state).wallpaper_cache, &needed);
 
                 (*state).display = display;
-                let mut client = RECT::default();
-                let _ = GetClientRect(self.hwnd, &mut client);
-                let preview = PanelLayout::new_with_bottom_reserve(
-                    (client.right - client.left).max(1) as u32,
-                    (client.bottom - client.top).max(1) as u32,
-                    0,
-                )
-                .preview_area;
-                let _ = SetWindowPos(
-                    (*state).preview_hwnd,
-                    None,
-                    preview.x,
-                    preview.y,
-                    preview.width as i32,
-                    preview.height as i32,
-                    SWP_NOACTIVATE | SWP_NOZORDER,
-                );
-                if let Some(canvas) = (*state).d2d_canvas.as_mut() {
-                    let _ = canvas.resize(preview.width, preview.height);
-                }
-                let _ = InvalidateRect(Some((*state).preview_hwnd), None, false);
+                sync_preview_elements(self.hwnd, &mut *state);
                 let _ = InvalidateRect(Some(self.hwnd), None, false);
                 let _ = UpdateWindow(self.hwnd);
             }
@@ -562,6 +538,279 @@ mod windows_renderer {
         preview_area: Rect,
     }
 
+    fn preview_element_kind(command: &PreviewDrawCommand) -> Option<PreviewElementKind> {
+        match command {
+            PreviewDrawCommand::Start { .. } => Some(PreviewElementKind::Start),
+            PreviewDrawCommand::Taskbar { .. } => Some(PreviewElementKind::Taskbar),
+            PreviewDrawCommand::Pills { .. } => Some(PreviewElementKind::Pills),
+            PreviewDrawCommand::Tray { .. } => Some(PreviewElementKind::Tray),
+            _ => None,
+        }
+    }
+
+    fn command_screen_bounds(command: &PreviewDrawCommand) -> Option<(Id, Rect)> {
+        match command {
+            PreviewDrawCommand::Taskbar {
+                screen_id, bounds, ..
+            }
+            | PreviewDrawCommand::Start {
+                screen_id, bounds, ..
+            }
+            | PreviewDrawCommand::Pills {
+                screen_id, bounds, ..
+            }
+            | PreviewDrawCommand::Tray {
+                screen_id, bounds, ..
+            }
+            | PreviewDrawCommand::SelectionHalo { screen_id, bounds } => Some((*screen_id, *bounds)),
+            _ => None,
+        }
+    }
+
+    struct DesiredPreviewElement {
+        kind: PreviewElementKind,
+        screen_id: Id,
+        bounds: Rect,
+        radius: i32,
+        commands: Vec<PreviewDrawCommand>,
+    }
+
+    fn shift_rect(rect: Rect, dx: i32, dy: i32) -> Rect {
+        Rect {
+            x: rect.x + dx,
+            y: rect.y + dy,
+            width: rect.width,
+            height: rect.height,
+        }
+    }
+
+    fn translate_command(command: &PreviewDrawCommand, dx: i32, dy: i32) -> PreviewDrawCommand {
+        match command {
+            PreviewDrawCommand::Taskbar {
+                screen_id,
+                bounds,
+                style,
+                geometry,
+                icons,
+            } => PreviewDrawCommand::Taskbar {
+                screen_id: *screen_id,
+                bounds: shift_rect(*bounds, dx, dy),
+                style: style.clone(),
+                geometry: geometry.clone(),
+                icons: icons.clone(),
+            },
+            PreviewDrawCommand::Start {
+                screen_id,
+                bounds,
+                enabled,
+                compact,
+            } => PreviewDrawCommand::Start {
+                screen_id: *screen_id,
+                bounds: shift_rect(*bounds, dx, dy),
+                enabled: *enabled,
+                compact: *compact,
+            },
+            PreviewDrawCommand::Pills {
+                screen_id,
+                bounds,
+                enabled,
+                items,
+            } => PreviewDrawCommand::Pills {
+                screen_id: *screen_id,
+                bounds: shift_rect(*bounds, dx, dy),
+                enabled: *enabled,
+                items: items.clone(),
+            },
+            PreviewDrawCommand::Tray {
+                screen_id,
+                bounds,
+                enabled,
+                show_time,
+                show_date,
+                hidden_zone,
+            } => PreviewDrawCommand::Tray {
+                screen_id: *screen_id,
+                bounds: shift_rect(*bounds, dx, dy),
+                enabled: *enabled,
+                show_time: *show_time,
+                show_date: *show_date,
+                hidden_zone: *hidden_zone,
+            },
+            PreviewDrawCommand::SurfaceZone {
+                screen_id,
+                kind,
+                bounds,
+                fill,
+            } => PreviewDrawCommand::SurfaceZone {
+                screen_id: *screen_id,
+                kind: *kind,
+                bounds: shift_rect(*bounds, dx, dy),
+                fill: *fill,
+            },
+            PreviewDrawCommand::SelectionHalo { screen_id, bounds } => {
+                PreviewDrawCommand::SelectionHalo {
+                    screen_id: *screen_id,
+                    bounds: shift_rect(*bounds, dx, dy),
+                }
+            }
+            PreviewDrawCommand::Wallpaper {
+                screen_id,
+                bounds,
+                source,
+                fallback,
+            } => PreviewDrawCommand::Wallpaper {
+                screen_id: *screen_id,
+                bounds: shift_rect(*bounds, dx, dy),
+                source: source.clone(),
+                fallback: *fallback,
+            },
+        }
+    }
+
+    fn preview_element_radius(command: &PreviewDrawCommand, height: u32) -> i32 {
+        match command {
+            PreviewDrawCommand::Taskbar {
+                style, geometry, ..
+            } => match style {
+                TaskbarStyle::FullWidth | TaskbarStyle::Classic => 0,
+                _ => geometry.layout.corner_radius as i32,
+            },
+            _ => (height as i32 / 2).min(14),
+        }
+    }
+
+    #[allow(unsafe_op_in_unsafe_fn)]
+    unsafe fn sync_preview_elements(parent: HWND, state: &mut WindowState) {
+        let desktop_id = state.display.preview_scene.desktop_id;
+        let commands = &state.display.preview_scene.commands;
+        let mut desired: Vec<DesiredPreviewElement> = Vec::new();
+        for command in commands {
+            let Some(kind) = preview_element_kind(command) else {
+                continue;
+            };
+            let Some((screen_id, bounds)) = command_screen_bounds(command) else {
+                continue;
+            };
+            if let Some(entry) = desired
+                .iter_mut()
+                .find(|entry| entry.kind == kind && entry.screen_id == screen_id)
+            {
+                entry
+                    .commands
+                    .push(translate_command(command, -bounds.x, -bounds.y));
+                continue;
+            }
+            let mut scene_commands = vec![translate_command(command, -bounds.x, -bounds.y)];
+            if let Some(halo) = commands.iter().find(|other| {
+                matches!(
+                    other,
+                    PreviewDrawCommand::SelectionHalo { screen_id: hs, bounds: hb }
+                        if *hs == screen_id && *hb == bounds
+                )
+            }) {
+                scene_commands.push(translate_command(halo, -bounds.x, -bounds.y));
+            }
+            desired.push(DesiredPreviewElement {
+                kind,
+                screen_id,
+                bounds,
+                radius: preview_element_radius(command, bounds.height),
+                commands: scene_commands,
+            });
+        }
+
+        let mut alive: Vec<HWND> = Vec::new();
+        for element in desired {
+            let x = element.bounds.x;
+            let y = element.bounds.y;
+            let width = element.bounds.width.max(1);
+            let height = element.bounds.height.max(1);
+            let scene = PreviewRenderScene {
+                desktop_id,
+                commands: element.commands,
+            };
+            let existing = state
+                .preview_elements
+                .iter()
+                .find(|(k, s, _)| *k == element.kind && *s == element.screen_id)
+                .map(|(_, _, hwnd)| *hwnd);
+            if let Some(hwnd) = existing {
+                let child = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut PreviewElementState;
+                if !child.is_null() {
+                    (*child).scene = scene;
+                    (*child).origin_x = x;
+                    (*child).origin_y = y;
+                    if let Some(canvas) = (*child).canvas.as_mut() {
+                        let _ = canvas.resize(width, height);
+                    }
+                }
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    x,
+                    y,
+                    width as i32,
+                    height as i32,
+                    SWP_NOACTIVATE | SWP_NOZORDER,
+                );
+                apply_preview_region(hwnd, width, height, element.radius);
+                let _ = InvalidateRect(Some(hwnd), None, false);
+                alive.push(hwnd);
+            } else if let Ok(hwnd) = CreateWindowExW(
+                WINDOW_EX_STYLE(0x00000020),
+                PCWSTR(PREVIEW_CLASS.as_ptr()),
+                PCWSTR([0u16].as_ptr()),
+                WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
+                x,
+                y,
+                width as i32,
+                height as i32,
+                Some(parent),
+                None,
+                None,
+                None,
+            ) {
+                apply_preview_region(hwnd, width, height, element.radius);
+                let canvas = super::D2dPreviewCanvas::create(hwnd, width, height).ok();
+                let child = Box::new(PreviewElementState {
+                    canvas,
+                    scene,
+                    origin_x: x,
+                    origin_y: y,
+                });
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(child) as isize);
+                let _ = InvalidateRect(Some(hwnd), None, false);
+                state.preview_elements.push((element.kind, element.screen_id, hwnd));
+                alive.push(hwnd);
+            }
+        }
+
+        state.preview_elements.retain(|(_, _, hwnd)| {
+            if alive.contains(hwnd) {
+                true
+            } else {
+                let _ = DestroyWindow(*hwnd);
+                false
+            }
+        });
+    }
+
+    unsafe fn apply_preview_region(hwnd: HWND, width: u32, height: u32, radius: i32) {
+        if radius <= 0 {
+            let _ = SetWindowRgn(hwnd, None, true);
+            return;
+        }
+        let region = CreateRoundRectRgn(
+            0,
+            0,
+            width as i32 + 1,
+            height as i32 + 1,
+            radius * 2,
+            radius * 2,
+        );
+        let _ = SetWindowRgn(hwnd, Some(region), true);
+    }
+
     impl PanelLayout {
         fn new(width: u32, height: u32) -> Self {
             Self::new_with_bottom_reserve(width, height, 0)
@@ -602,9 +851,9 @@ mod windows_renderer {
             };
             let preview_area = Rect {
                 x: 22,
-                y: 104,
+                y: 114,
                 width: width.saturating_sub(44).max(320),
-                height: height.saturating_sub(124 + bottom_reserve).max(180),
+                height: height.saturating_sub(134 + bottom_reserve).max(180),
             };
             Self {
                 header,
@@ -1371,11 +1620,45 @@ mod windows_renderer {
                 self.last_client_size.1,
                 reserve,
             );
-            let viewport = Rect {
-                x: 0,
-                y: 0,
-                width: layout.preview_area.width,
-                height: layout.preview_area.height,
+            let screens = self.screen_infos();
+            let mut prefs_map: BTreeMap<Id, ElementPrefs> = BTreeMap::new();
+            for s in &screens {
+                let p = self
+                    .prefs_by_surface
+                    .get(&(self.selected_desktop_id, s.id))
+                    .cloned()
+                    .unwrap_or_else(|| self.prefs.clone());
+                prefs_map.insert(s.id, p);
+            }
+            prefs_map.insert(self.selected_screen_id, self.prefs.clone());
+            let monitors = compute_side_by_side_monitors(
+                layout.preview_area,
+                &screens,
+                &prefs_map,
+                &self.prefs,
+            );
+            let viewport = match monitors.as_slice() {
+                [] => layout.preview_area,
+                [(_, single)] => single.monitor,
+                many => {
+                    let mut left = many[0].1.monitor.x;
+                    let mut top = many[0].1.monitor.y;
+                    let mut right = left + many[0].1.monitor.width as i32;
+                    let mut bottom = top + many[0].1.monitor.height as i32;
+                    for (_, rects) in many.iter().skip(1) {
+                        let m = rects.monitor;
+                        left = left.min(m.x);
+                        top = top.min(m.y);
+                        right = right.max(m.x + m.width as i32);
+                        bottom = bottom.max(m.y + m.height as i32);
+                    }
+                    Rect {
+                        x: left,
+                        y: top,
+                        width: (right - left).max(1) as u32,
+                        height: (bottom - top).max(1) as u32,
+                    }
+                }
             };
             let model = PreviewModel::default();
             model
@@ -1761,10 +2044,11 @@ mod windows_renderer {
             WM_PAINT => {
                 let mut paint = PAINTSTRUCT::default();
                 let _ = BeginPaint(hwnd, &mut paint);
-                let parent = GetParent(hwnd).unwrap_or_default();
-                let state = GetWindowLongPtrW(parent, GWLP_USERDATA) as *mut WindowState;
-                if !state.is_null() {
-                    paint_d2d_preview(&mut *state);
+                let child = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut PreviewElementState;
+                if !child.is_null() {
+                    if let Some(canvas) = (*child).canvas.as_mut() {
+                        let _ = canvas.render(&(*child).scene);
+                    }
                 }
                 let _ = EndPaint(hwnd, &paint);
                 LRESULT(0)
@@ -1772,19 +2056,12 @@ mod windows_renderer {
             WM_LBUTTONDOWN | WM_RBUTTONDOWN => {
                 let parent = GetParent(hwnd).unwrap_or_default();
                 let state = GetWindowLongPtrW(parent, GWLP_USERDATA) as *mut WindowState;
-                if !state.is_null() {
-                    let point = lparam_to_client_point(hwnd, lparam);
-                    let mut client = RECT::default();
-                    let _ = GetClientRect(parent, &mut client);
-                    let preview = PanelLayout::new_with_bottom_reserve(
-                        (client.right - client.left).max(1) as u32,
-                        (client.bottom - client.top).max(1) as u32,
-                        0,
-                    )
-                    .preview_area;
+                let child = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut PreviewElementState;
+                if !state.is_null() && !child.is_null() {
+                    let local = lparam_to_client_point(hwnd, lparam);
                     let point = POINT {
-                        x: point.x + preview.x,
-                        y: point.y + preview.y,
+                        x: local.x + (*child).origin_x,
+                        y: local.y + (*child).origin_y,
                     };
                     if message == WM_LBUTTONDOWN {
                         (*state).click = Some((point.x, point.y));
@@ -1793,6 +2070,14 @@ mod windows_renderer {
                     }
                 }
                 LRESULT(0)
+            }
+            WM_NCDESTROY => {
+                let child = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut PreviewElementState;
+                if !child.is_null() {
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                    drop(Box::from_raw(child));
+                }
+                DefWindowProcW(hwnd, message, wparam, lparam)
             }
             _ => DefWindowProcW(hwnd, message, wparam, lparam),
         }
@@ -2029,13 +2314,6 @@ mod windows_renderer {
                     );
                 }
 
-                if state.d2d_canvas.is_none() {
-                    let prefs = display
-                        .screen_prefs
-                        .get(screen_id)
-                        .unwrap_or(&display.prefs);
-                    paint_monitor_zones(hdc, state, rects, prefs);
-                }
             }
 
             // Petit panneau flottant header (à définir)
@@ -2084,13 +2362,7 @@ mod windows_renderer {
         }
     }
 
-    unsafe fn paint_d2d_preview(state: &mut WindowState) {
-        let Some(canvas) = state.d2d_canvas.as_mut() else {
-            return;
-        };
-        let _ = canvas.render(&state.display.preview_scene);
-    }
-
+    #[allow(dead_code)]
     unsafe fn paint_monitor_zones(
         hdc: HDC,
         state: &WindowState,

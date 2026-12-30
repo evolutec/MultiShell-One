@@ -7,6 +7,7 @@ publish = false
 
 [dependencies]
 ms-core.workspace = true
+ms-platform-windows.workspace = true
 ms-ui.workspace = true
 thiserror.workspace = true
 

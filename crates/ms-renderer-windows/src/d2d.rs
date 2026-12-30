@@ -1,6 +1,7 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 
 use ms_core::{Rect, TaskbarStyle};
+use ms_platform_windows::TaskbarLayerKind;
 use ms_ui::{PreviewDrawCommand, PreviewPillItem, PreviewRenderScene, PreviewTaskbarIcon, Rgba};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::{
@@ -14,10 +15,28 @@ use windows::Win32::Graphics::Direct2D::{
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-    DWRITE_FONT_WEIGHT_NORMAL, DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat,
+    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER,
+    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN;
 use windows::core::PCWSTR;
+
+const TASKBAR_BG: Rgba = Rgba(32, 35, 35, 255);
+const LAYER_START: Rgba = Rgba(50, 74, 96, 255);
+const LAYER_APPS: Rgba = Rgba(53, 63, 72, 255);
+const LAYER_PILL: Rgba = Rgba(104, 77, 86, 255);
+const LAYER_TRAY: Rgba = Rgba(71, 81, 60, 255);
+const LAYER_CONTROL_CENTER: Rgba = Rgba(103, 89, 75, 255);
+const LAYER_CUSTOMIZATION: Rgba = Rgba(51, 80, 106, 255);
+const START_TILE: Rgba = Rgba(0, 164, 239, 255);
+const START_TILE_DISABLED: Rgba = Rgba(88, 100, 114, 255);
+const ICON_SLOT_ACTIVE: Rgba = Rgba(68, 71, 74, 255);
+const ICON_SLOT_RUNNING: Rgba = Rgba(47, 49, 51, 255);
+const ICON_SLOT_IDLE: Rgba = Rgba(39, 41, 43, 255);
+const ICON_SLOT_ACTIVE_BORDER: Rgba = Rgba(108, 114, 120, 255);
+const TEXT_PRIMARY: Rgba = Rgba(241, 245, 249, 255);
+const TEXT_MUTED: Rgba = Rgba(150, 160, 175, 255);
+const HALO: Rgba = Rgba(56, 189, 248, 255);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum D2dRenderMode {
@@ -43,6 +62,12 @@ impl std::fmt::Display for D2dError {
 }
 
 impl std::error::Error for D2dError {}
+
+impl From<windows::core::Error> for D2dError {
+    fn from(error: windows::core::Error) -> Self {
+        Self::Target(error)
+    }
+}
 
 pub struct D2dPreviewCanvas {
     target: ID2D1HwndRenderTarget,
@@ -72,6 +97,10 @@ impl D2dPreviewCanvas {
             )
         }
         .map_err(D2dError::Text)?;
+        unsafe {
+            let _ = text_format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            let _ = text_format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        }
         let (target, mode) = create_target(&factory, hwnd, width, height, false)
             .or_else(|_| create_target(&factory, hwnd, width, height, true))?;
         Ok(Self {
@@ -102,6 +131,7 @@ impl D2dPreviewCanvas {
     pub fn render(&self, scene: &PreviewRenderScene) -> Result<(), D2dError> {
         unsafe {
             self.target.BeginDraw();
+            self.target.Clear(Some(&color(TASKBAR_BG)));
             for command in &scene.commands {
                 self.draw_command(command).map_err(D2dError::Target)?;
             }
@@ -111,18 +141,91 @@ impl D2dPreviewCanvas {
 
     unsafe fn draw_command(&self, command: &PreviewDrawCommand) -> windows::core::Result<()> {
         match command {
-            PreviewDrawCommand::Wallpaper {
-                bounds, fallback, ..
-            } => {
-                self.fill_rect(*bounds, *fallback, 0.0)?;
+            PreviewDrawCommand::Wallpaper { bounds, fallback, .. } => {
+                self.fill_rect(*bounds, *fallback, 0.0)
             }
-            PreviewDrawCommand::Taskbar { bounds, style, .. } => {
+            PreviewDrawCommand::Taskbar {
+                bounds,
+                style,
+                geometry,
+                icons,
+                ..
+            } => {
                 let radius = match style {
                     TaskbarStyle::FullWidth | TaskbarStyle::Classic => 0.0,
-                    TaskbarStyle::Dock => 8.0,
-                    TaskbarStyle::Pill | TaskbarStyle::NotchedPill => bounds.height as f32 / 2.0,
+                    _ => geometry.layout.corner_radius as f32,
                 };
-                self.fill_rect(*bounds, Rgba(18, 22, 30, 242), radius)?;
+                self.fill_rect(*bounds, TASKBAR_BG, radius)?;
+                let base = geometry.layout.visual;
+                for layer in &geometry.layers {
+                    let local = Rect {
+                        x: bounds.x + (layer.bounds.x - base.x),
+                        y: bounds.y + (layer.bounds.y - base.y),
+                        width: layer.bounds.width,
+                        height: layer.bounds.height,
+                    };
+                    let (fill, label, tiles) = match layer.kind {
+                        TaskbarLayerKind::Start => (LAYER_START, None, true),
+                        TaskbarLayerKind::PinnedApp => (LAYER_APPS, None, false),
+                        TaskbarLayerKind::Pill => (LAYER_PILL, Some("Pills"), false),
+                        TaskbarLayerKind::NotificationArea => (LAYER_TRAY, Some("Tray"), false),
+                        TaskbarLayerKind::ControlCenter => {
+                            (LAYER_CONTROL_CENTER, Some("CC"), false)
+                        }
+                        TaskbarLayerKind::Customization => {
+                            (LAYER_CUSTOMIZATION, Some("Config"), false)
+                        }
+                    };
+                    self.fill_rect(local, fill, 6.0)?;
+                    if tiles {
+                        self.draw_start_tiles(local, START_TILE)?;
+                    } else if let Some(label) = label {
+                        self.draw_text(local, label, TEXT_PRIMARY)?;
+                    }
+                }
+                for slot in &geometry.icon_slots {
+                    let local = Rect {
+                        x: bounds.x + (slot.bounds.x - base.x),
+                        y: bounds.y + (slot.bounds.y - base.y),
+                        width: slot.bounds.width,
+                        height: slot.bounds.height,
+                    };
+                    let icon = icons.get(slot.index);
+                    let active = icon.is_some_and(|icon| icon.active);
+                    let running = icon.is_some_and(|icon| icon.running);
+                    let fill = if active {
+                        ICON_SLOT_ACTIVE
+                    } else if running {
+                        ICON_SLOT_RUNNING
+                    } else {
+                        ICON_SLOT_IDLE
+                    };
+                    self.fill_rect(local, fill, 5.0)?;
+                    if active {
+                        self.stroke_rect(local, ICON_SLOT_ACTIVE_BORDER, 1.0, 5.0)?;
+                    }
+                    if let Some(icon) = icon {
+                        let inset = 6;
+                        let glyph = Rect {
+                            x: local.x + inset,
+                            y: local.y + inset,
+                            width: local.width.saturating_sub(inset as u32 * 2).max(1),
+                            height: local.height.saturating_sub(inset as u32 * 2).max(1),
+                        };
+                        let tint = if active {
+                            Rgba(140, 160, 190, 255)
+                        } else if running {
+                            Rgba(110, 126, 150, 255)
+                        } else {
+                            Rgba(88, 100, 120, 255)
+                        };
+                        self.fill_rect(glyph, tint, 4.0)?;
+                        if let Some(ch) = icon.label.chars().next() {
+                            self.draw_text(glyph, &ch.to_uppercase().to_string(), TEXT_PRIMARY)?;
+                        }
+                    }
+                }
+                Ok(())
             }
             PreviewDrawCommand::Start {
                 bounds,
@@ -130,24 +233,28 @@ impl D2dPreviewCanvas {
                 compact,
                 ..
             } => {
-                self.fill_rect(
-                    *bounds,
-                    if *enabled {
-                        Rgba(18, 22, 30, 245)
-                    } else {
-                        Rgba(45, 50, 60, 150)
-                    },
-                    8.0,
-                )?;
-                self.draw_text(
-                    *bounds,
-                    if *compact { "⊞" } else { "Start" },
-                    if *enabled {
-                        Rgba(241, 245, 249, 255)
-                    } else {
-                        Rgba(150, 160, 175, 190)
-                    },
-                )?;
+                let radius = (bounds.height / 2).min(14) as f32;
+                self.fill_rect(*bounds, TASKBAR_BG, radius)?;
+                if *compact {
+                    let tile = ((bounds.height as f32 * 0.24).round() as i32).clamp(4, 10);
+                    let inner = Rect {
+                        x: bounds.x + (bounds.width as i32 - tile) / 2,
+                        y: bounds.y + (bounds.height as i32 - tile) / 2,
+                        width: tile as u32,
+                        height: tile as u32,
+                    };
+                    self.fill_rect(
+                        inner,
+                        if *enabled { START_TILE } else { START_TILE_DISABLED },
+                        (tile as f32 * 0.12).max(1.0),
+                    )?;
+                } else {
+                    self.draw_start_tiles(
+                        *bounds,
+                        if *enabled { START_TILE } else { START_TILE_DISABLED },
+                    )?;
+                }
+                Ok(())
             }
             PreviewDrawCommand::Pills {
                 bounds,
@@ -155,25 +262,22 @@ impl D2dPreviewCanvas {
                 items,
                 ..
             } => {
+                let radius = (bounds.height / 2).min(14) as f32;
                 self.fill_rect(
                     *bounds,
                     if *enabled {
-                        Rgba(48, 42, 62, 245)
+                        LAYER_PILL
                     } else {
-                        Rgba(45, 50, 60, 150)
+                        Rgba(52, 47, 55, 255)
                     },
-                    8.0,
+                    radius,
                 )?;
-                let label = pills_label(items);
+                let label = pills_label(items, *enabled);
                 self.draw_text(
                     *bounds,
                     &label,
-                    if *enabled {
-                        Rgba(241, 245, 249, 255)
-                    } else {
-                        Rgba(150, 160, 175, 190)
-                    },
-                )?;
+                    if *enabled { TEXT_PRIMARY } else { TEXT_MUTED },
+                )
             }
             PreviewDrawCommand::Tray {
                 bounds,
@@ -183,41 +287,53 @@ impl D2dPreviewCanvas {
                 hidden_zone,
                 ..
             } => {
+                let radius = (bounds.height / 2).min(14) as f32;
                 self.fill_rect(
                     *bounds,
                     if *enabled {
-                        Rgba(34, 52, 44, 245)
+                        LAYER_TRAY
                     } else {
-                        Rgba(45, 50, 60, 150)
+                        Rgba(45, 49, 44, 255)
                     },
-                    8.0,
+                    radius,
                 )?;
-                let mut label = String::new();
-                if *hidden_zone {
-                    label.push_str("^  ");
-                }
-                if *show_time {
-                    label.push_str("14:55");
-                }
-                if *show_date {
-                    label.push_str("  29/12");
-                }
+                let label = tray_label(*enabled, *show_time, *show_date, *hidden_zone);
                 self.draw_text(
                     *bounds,
                     &label,
-                    if *enabled {
-                        Rgba(241, 245, 249, 255)
-                    } else {
-                        Rgba(150, 160, 175, 190)
-                    },
-                )?;
+                    if *enabled { TEXT_PRIMARY } else { TEXT_MUTED },
+                )
             }
             PreviewDrawCommand::SurfaceZone { bounds, fill, .. } => {
-                self.fill_rect(*bounds, *fill, 8.0)?;
+                self.fill_rect(*bounds, *fill, 8.0)
             }
             PreviewDrawCommand::SelectionHalo { bounds, .. } => {
-                self.stroke_rect(*bounds, Rgba(56, 189, 248, 255), 2.0, 8.0)?;
+                self.stroke_rect(*bounds, HALO, 2.0, 8.0)
             }
+        }
+    }
+
+    unsafe fn draw_start_tiles(&self, rect: Rect, tile_color: Rgba) -> windows::core::Result<()> {
+        let cx = rect.x + rect.width as i32 / 2;
+        let cy = rect.y + rect.height as i32 / 2;
+        let tile = ((rect.height as f32 * 0.146).round() as i32).clamp(3, 8);
+        let gap = 2i32;
+        for (dx, dy) in [
+            (-tile - gap / 2, -tile - gap / 2),
+            (gap / 2, -tile - gap / 2),
+            (-tile - gap / 2, gap / 2),
+            (gap / 2, gap / 2),
+        ] {
+            self.fill_rect(
+                Rect {
+                    x: cx + dx,
+                    y: cy + dy,
+                    width: tile as u32,
+                    height: tile as u32,
+                },
+                tile_color,
+                0.0,
+            )?;
         }
         Ok(())
     }
@@ -262,10 +378,10 @@ impl D2dPreviewCanvas {
             &utf16,
             &self.text_format,
             &d2_rect(Rect {
-                x: rect.x + 7,
-                y: rect.y + 3,
-                width: rect.width.saturating_sub(14),
-                height: rect.height.saturating_sub(6),
+                x: rect.x + 4,
+                y: rect.y + 2,
+                width: rect.width.saturating_sub(8),
+                height: rect.height.saturating_sub(4),
             }),
             &brush,
             windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_NONE,
@@ -338,7 +454,10 @@ fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-fn pills_label(items: &[PreviewPillItem]) -> String {
+fn pills_label(items: &[PreviewPillItem], enabled: bool) -> String {
+    if !enabled {
+        return "Pills (off)".to_string();
+    }
     let labels: Vec<&str> = items
         .iter()
         .filter(|item| item.enabled)
@@ -348,6 +467,27 @@ fn pills_label(items: &[PreviewPillItem]) -> String {
         "Pills".to_string()
     } else {
         labels.join(" · ")
+    }
+}
+
+fn tray_label(enabled: bool, show_time: bool, show_date: bool, hidden_zone: bool) -> String {
+    if !enabled {
+        return "Tray (off)".to_string();
+    }
+    let mut parts = Vec::new();
+    if hidden_zone {
+        parts.push("^".to_string());
+    }
+    if show_time {
+        parts.push("14:55".to_string());
+    }
+    if show_date {
+        parts.push("29/12".to_string());
+    }
+    if parts.is_empty() {
+        "Tray".to_string()
+    } else {
+        parts.join("  ")
     }
 }
 
