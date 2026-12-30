@@ -29,15 +29,15 @@ mod windows_renderer {
         COLORREF, GENERIC_READ, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
     };
     use windows::Win32::Graphics::Gdi::{
-        BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, CreateCompatibleDC,
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, CreateCompatibleDC,
         CreateDIBSection, CreateFontW, CreatePen, CreateSolidBrush, DIB_RGB_COLORS, DeleteDC,
-        DeleteObject, EndPaint, FillRect, FrameRect, GetObjectW, HALFTONE, HBITMAP, HDC, HFONT,
+        DeleteObject, EndPaint, FillRect, FrameRect, HALFTONE, HBITMAP, HDC, HFONT,
         HGDIOBJ, InvalidateRect, PAINTSTRUCT, PS_SOLID, RoundRect, SRCCOPY, SelectObject, SetBkMode,
         SetStretchBltMode, SetTextColor, StretchBlt, TRANSPARENT, TextOutW, UpdateWindow,
     };
     use windows::Win32::Graphics::Imaging::{
-        CLSID_WICImagingFactory, GUID_WICPixelFormat32bppBGRA, IWICImagingFactory,
-        WICBitmapDitherTypeNone, WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnLoad,
+        CLSID_WICImagingFactory, GUID_WICPixelFormat32bppBGRA, IWICBitmapSource, IWICImagingFactory,
+        WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnLoad,
     };
     use windows::Win32::System::Com::{
         CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
@@ -228,14 +228,19 @@ mod windows_renderer {
         has_pending_changes: bool,
     }
 
+    struct CachedBitmap {
+        bitmap: HBITMAP,
+        size: (i32, i32),
+        last_use: u64,
+    }
+
     struct WindowState {
         display: PanelDisplay,
         wallpaper_path: Option<String>,
         click: Option<(i32, i32)>,
         right_click: Option<(i32, i32)>,
-        wallpaper_bitmap: Option<HBITMAP>,
-        wallpaper_size: (i32, i32),
-        wallpaper_cache: BTreeMap<String, (HBITMAP, (i32, i32))>,
+        wallpaper_cache: BTreeMap<String, CachedBitmap>,
+        cache_tick: u64,
         logo_bitmap: Option<HBITMAP>,
         logo_size: (i32, i32),
         font_title: HFONT,
@@ -246,11 +251,8 @@ mod windows_renderer {
     impl Drop for WindowState {
         fn drop(&mut self) {
             unsafe {
-                if let Some(bitmap) = self.wallpaper_bitmap.take() {
-                    let _ = DeleteObject(HGDIOBJ(bitmap.0));
-                }
-                for (_, (bitmap, _)) in self.wallpaper_cache.iter() {
-                    let _ = DeleteObject(HGDIOBJ(bitmap.0));
+                for (_, entry) in self.wallpaper_cache.iter() {
+                    let _ = DeleteObject(HGDIOBJ(entry.bitmap.0));
                 }
                 self.wallpaper_cache.clear();
                 if let Some(bitmap) = self.logo_bitmap.take() {
@@ -303,27 +305,29 @@ mod windows_renderer {
             .map_err(|error| RendererError::Win32(error.code().0 as u32))?;
 
             let wallpaper_path = display.wallpaper_path.clone();
-            let (wallpaper_bitmap, wallpaper_size) = wallpaper_path
-                .as_deref()
-                .and_then(|path| unsafe { load_wic_bitmap(path) })
-                .map(|(bmp, w, h)| (Some(bmp), (w, h)))
-                .unwrap_or((None, (0, 0)));
-
             let logo_candidates = ["logo Multishell One.png", "logo.png", "logo.bmp"];
             let (logo_bitmap, logo_size) = logo_candidates
                 .iter()
-                .find_map(|name| unsafe { load_wic_bitmap(name) })
+                .find_map(|name| unsafe { load_wic_bitmap(name, 256) })
                 .map(|(bmp, w, h)| (Some(bmp), (w, h)))
                 .unwrap_or((None, (0, 0)));
+
+            let mut wallpaper_cache = BTreeMap::new();
+            let mut cache_tick = 0u64;
+            let mut needed: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+            if let Some(p) = wallpaper_path.clone().filter(|p| !p.is_empty()) { needed.insert(p); }
+            for (_, p) in display.screen_wallpapers.iter() { if let Some(p) = p.clone().filter(|p| !p.is_empty()) { needed.insert(p); } }
+            for (_, p) in display.desktop_wallpapers.iter() { if let Some(p) = p.clone().filter(|p| !p.is_empty()) { needed.insert(p); } }
+            for p in &needed { unsafe { ensure_wallpaper_cached(&mut wallpaper_cache, &mut cache_tick, p); } }
+            unsafe { prune_wallpaper_cache(&mut wallpaper_cache, &needed); }
 
             let state = Box::new(WindowState {
                 display,
                 wallpaper_path,
                 click: None,
                 right_click: None,
-                wallpaper_bitmap,
-                wallpaper_size,
-                wallpaper_cache: BTreeMap::new(),
+                wallpaper_cache,
+                cache_tick,
                 logo_bitmap,
                 logo_size,
                 font_title: unsafe { make_font(18, 600) },
@@ -372,44 +376,23 @@ mod windows_renderer {
                 return;
             }
             unsafe {
-                if (*state).wallpaper_path != display.wallpaper_path {
-                    let wallpaper_path = display.wallpaper_path.clone();
-                    let (wallpaper_bitmap, wallpaper_size) = wallpaper_path
-                        .as_deref()
-                        .and_then(|path| load_wic_bitmap(path))
-                        .map(|(bitmap, width, height)| (Some(bitmap), (width, height)))
-                        .unwrap_or((None, (0, 0)));
-                    if let Some(bitmap) = (*state).wallpaper_bitmap.take() {
-                        let _ = DeleteObject(HGDIOBJ(bitmap.0));
-                    }
-                    (*state).wallpaper_bitmap = wallpaper_bitmap;
-                    (*state).wallpaper_size = wallpaper_size;
-                    (*state).wallpaper_path = wallpaper_path;
+                (*state).wallpaper_path = display.wallpaper_path.clone();
+
+                let mut needed: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+                if let Some(p) = (*state).wallpaper_path.clone().filter(|p| !p.is_empty()) {
+                    needed.insert(p);
+                }
+                for (_, p) in display.screen_wallpapers.iter() {
+                    if let Some(p) = p.clone().filter(|p| !p.is_empty()) { needed.insert(p); }
+                }
+                for (_, p) in display.desktop_wallpapers.iter() {
+                    if let Some(p) = p.clone().filter(|p| !p.is_empty()) { needed.insert(p); }
                 }
 
-                // Cache wallpapers for desktop cards (per-desktop thumbnails)
-                let mut needed: Vec<String> = display
-                    .desktop_wallpapers
-                    .iter()
-                    .filter_map(|(_, p)| p.clone())
-                    .collect();
-                needed.sort();
-                needed.dedup();
-                // drop unused
-                let stale: Vec<String> = (*state)
-                    .wallpaper_cache
-                    .keys()
-                    .filter(|k| !needed.iter().any(|n| n == *k))
-                    .cloned()
-                    .collect();
-                for k in stale {
-                    if let Some((bmp, _)) = (*state).wallpaper_cache.remove(&k) {
-                        let _ = DeleteObject(HGDIOBJ(bmp.0));
-                    }
+                for p in &needed {
+                    ensure_wallpaper_cached(&mut (*state).wallpaper_cache, &mut (*state).cache_tick, p);
                 }
-                for path in needed {
-                    ensure_wallpaper_cached(&mut (*state).wallpaper_cache, &path);
-                }
+                prune_wallpaper_cache(&mut (*state).wallpaper_cache, &needed);
 
                 (*state).display = display;
                 let _ = InvalidateRect(Some(self.hwnd), None, false);
@@ -1605,17 +1588,21 @@ mod windows_renderer {
                     .and_then(|(_, p)| p.clone());
                 let mut painted = false;
                 if let Some(path) = thumb_path.as_deref() {
-                    if let Some((bmp, size)) = state.wallpaper_cache.get(path) {
-                        paint_cached_bitmap(hdc, thumb, *bmp, *size);
+                    if let Some(entry) = state.wallpaper_cache.get(path) {
+                        paint_cached_bitmap(hdc, thumb, entry.bitmap, entry.size);
                         painted = true;
                     }
                 }
                 if !painted {
-                    if let Some(bmp) = state.wallpaper_bitmap {
-                        paint_cached_bitmap(hdc, thumb, bmp, state.wallpaper_size);
-                    } else {
-                        rounded_fill(hdc, thumb, Rgba(30, 58, 138, 255), 5);
+                    if let Some(path) = state.wallpaper_path.clone() {
+                        if let Some(entry) = state.wallpaper_cache.get(&path) {
+                            paint_cached_bitmap(hdc, thumb, entry.bitmap, entry.size);
+                            painted = true;
+                        }
                     }
+                }
+                if !painted {
+                    rounded_fill(hdc, thumb, Rgba(30, 58, 138, 255), 5);
                 }
                 frame(hdc, thumb, if selected { ACCENT } else { BORDER_SUBTLE });
 
@@ -1669,22 +1656,25 @@ mod windows_renderer {
                     if selected { ACCENT } else { TEXT_MUTED },
                 );
 
-                // Fond d'écran réel (cache WIC) par écran/bureau
+                // Fond d'écran réel (cache) par écran/bureau
                 let wp_path = display.screen_wallpapers.get(screen_id).cloned().flatten();
                 let mut painted = false;
                 if let Some(path) = wp_path {
-                    ensure_wallpaper_cached(&mut state.wallpaper_cache, &path);
-                    if let Some((bmp, size)) = state.wallpaper_cache.get(&path).copied() {
-                        paint_cached_bitmap(hdc, mon, bmp, size);
+                    if let Some(entry) = state.wallpaper_cache.get(&path) {
+                        paint_cached_bitmap(hdc, mon, entry.bitmap, entry.size);
                         painted = true;
                     }
                 }
                 if !painted {
-                    if let Some(bmp) = state.wallpaper_bitmap {
-                        paint_cached_bitmap(hdc, mon, bmp, state.wallpaper_size);
-                    } else {
-                        fill(hdc, mon, Rgba(24, 34, 52, 255));
+                    if let Some(path) = state.wallpaper_path.clone() {
+                        if let Some(entry) = state.wallpaper_cache.get(&path) {
+                            paint_cached_bitmap(hdc, mon, entry.bitmap, entry.size);
+                            painted = true;
+                        }
                     }
+                }
+                if !painted {
+                    fill(hdc, mon, Rgba(24, 34, 52, 255));
                 }
 
                 // Contour du moniteur
@@ -2049,19 +2039,43 @@ mod windows_renderer {
         }
     }
 
+    const WALLPAPER_CACHE_MAX: usize = 8;
+    const WALLPAPER_DECODE_MAX_PX: u32 = 1920;
+
     unsafe fn ensure_wallpaper_cached(
-        cache: &mut BTreeMap<String, (HBITMAP, (i32, i32))>,
+        cache: &mut BTreeMap<String, CachedBitmap>,
+        cache_tick: &mut u64,
         path: &str,
     ) {
-        if path.trim().is_empty() || cache.contains_key(path) {
+        if path.trim().is_empty() {
             return;
         }
-        if let Some((bmp, w, h)) = unsafe { load_wic_bitmap(path) } {
-            cache.insert(path.to_string(), (bmp, (w, h)));
+        *cache_tick += 1;
+        if let Some(entry) = cache.get_mut(path) {
+            entry.last_use = *cache_tick;
+            return;
+        }
+        if let Some((bitmap, w, h)) = unsafe { load_wic_bitmap(path, WALLPAPER_DECODE_MAX_PX) } {
+            cache.insert(path.to_string(), CachedBitmap { bitmap, size: (w, h), last_use: *cache_tick });
         }
     }
 
-    unsafe fn load_wic_bitmap(path: &str) -> Option<(HBITMAP, i32, i32)> {
+    unsafe fn prune_wallpaper_cache(cache: &mut BTreeMap<String, CachedBitmap>, needed: &std::collections::BTreeSet<String>) {
+        let stale: Vec<String> = cache.keys().filter(|k| !needed.contains(*k)).cloned().collect();
+        for key in stale {
+            if let Some(entry) = cache.remove(&key) {
+                unsafe { let _ = DeleteObject(HGDIOBJ(entry.bitmap.0)); }
+            }
+        }
+        while cache.len() > WALLPAPER_CACHE_MAX {
+            let Some((oldest_key, _)) = cache.iter().min_by_key(|(_, v)| v.last_use).map(|(k, v)| (k.clone(), v.last_use)) else { break; };
+            if let Some(entry) = cache.remove(&oldest_key) {
+                unsafe { let _ = DeleteObject(HGDIOBJ(entry.bitmap.0)); }
+            }
+        }
+    }
+
+    unsafe fn load_wic_bitmap(path: &str, max_px: u32) -> Option<(HBITMAP, i32, i32)> {
         let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         let factory: IWICImagingFactory =
             unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()? };
@@ -2078,11 +2092,35 @@ mod windows_renderer {
                 .ok()?
         };
         let frame = unsafe { decoder.GetFrame(0).ok()? };
+        let mut width = 0u32;
+        let mut height = 0u32;
+        unsafe { frame.GetSize(&mut width, &mut height).ok()?; }
+        if width == 0 || height == 0 {
+            return None;
+        }
+
+        // Scale down to target size to cap memory (biggest win).
+        let max_dim = width.max(height);
+        let (target_w, target_h) = if max_dim > max_px {
+            let scale = max_px as f32 / max_dim as f32;
+            (((width as f32 * scale).round() as u32).max(1), ((height as f32 * scale).round() as u32).max(1))
+        } else {
+            (width, height)
+        };
+
+        let source: IWICBitmapSource = if target_w != width || target_h != height {
+            let scaler = unsafe { factory.CreateBitmapScaler().ok()? };
+            unsafe { scaler.Initialize(&frame, target_w, target_h, WICBitmapInterpolationModeFant).ok()?; }
+            windows::core::Interface::cast::<IWICBitmapSource>(&scaler).ok()?
+        } else {
+            windows::core::Interface::cast::<IWICBitmapSource>(&frame).ok()?
+        };
+
         let converter = unsafe { factory.CreateFormatConverter().ok()? };
         unsafe {
             converter
                 .Initialize(
-                    &frame,
+                    &source,
                     &GUID_WICPixelFormat32bppBGRA,
                     WICBitmapDitherTypeNone,
                     None,
@@ -2091,26 +2129,17 @@ mod windows_renderer {
                 )
                 .ok()?;
         }
-        let mut width = 0u32;
-        let mut height = 0u32;
-        unsafe {
-            converter.GetSize(&mut width, &mut height).ok()?;
-        }
-        if width == 0 || height == 0 {
-            return None;
-        }
-        let stride = width.checked_mul(4)?;
-        let mut pixels = vec![0u8; stride.checked_mul(height)? as usize];
-        unsafe {
-            converter
-                .CopyPixels(std::ptr::null(), stride, &mut pixels)
-                .ok()?;
-        }
+        let mut out_w = 0u32;
+        let mut out_h = 0u32;
+        unsafe { converter.GetSize(&mut out_w, &mut out_h).ok()?; }
+        if out_w == 0 || out_h == 0 { return None; }
+
+        let stride = out_w.checked_mul(4)? as i32;
         let mut info = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: width as i32,
-                biHeight: -(height as i32),
+                biWidth: out_w as i32,
+                biHeight: -(out_h as i32),
                 biPlanes: 1,
                 biBitCount: 32,
                 biCompression: BI_RGB.0,
@@ -2119,26 +2148,18 @@ mod windows_renderer {
             ..Default::default()
         };
         let mut bits = std::ptr::null_mut();
-        let bitmap =
-            unsafe { CreateDIBSection(None, &mut info, DIB_RGB_COLORS, &mut bits, None, 0).ok()? };
+        let bitmap = unsafe { CreateDIBSection(None, &mut info, DIB_RGB_COLORS, &mut bits, None, 0).ok()? };
         if bits.is_null() {
-            unsafe {
-                let _ = DeleteObject(HGDIOBJ(bitmap.0));
-            }
+            unsafe { let _ = DeleteObject(HGDIOBJ(bitmap.0)); }
             return None;
         }
-        unsafe {
-            std::ptr::copy_nonoverlapping(pixels.as_ptr(), bits.cast(), pixels.len());
+        // Decode directly into the DIB pixels (no extra full-res Vec copy).
+        let buffer = unsafe { std::slice::from_raw_parts_mut(bits.cast::<u8>(), (stride.unsigned_abs() * out_h) as usize) };
+        if unsafe { converter.CopyPixels(std::ptr::null(), stride.unsigned_abs(), buffer) }.is_err() {
+            unsafe { let _ = DeleteObject(HGDIOBJ(bitmap.0)); }
+            return None;
         }
-        let mut bm = BITMAP::default();
-        let _ = unsafe {
-            GetObjectW(
-                HGDIOBJ(bitmap.0),
-                std::mem::size_of::<BITMAP>() as i32,
-                Some((&mut bm as *mut BITMAP).cast()),
-            )
-        };
-        Some((bitmap, width as i32, height as i32))
+        Some((bitmap, out_w as i32, out_h as i32))
     }
 
     fn to_colorref(color: Rgba) -> COLORREF {

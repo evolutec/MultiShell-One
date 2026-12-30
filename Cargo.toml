@@ -28,3 +28,9 @@ ms-renderer-windows = { path = "crates/ms-renderer-windows" }
 ms-ui = { path = "crates/ms-ui" }
 ms-contract-tests = { path = "crates/ms-contract-tests" }
 ms-test-fixtures = { path = "crates/ms-test-fixtures" }
+
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
