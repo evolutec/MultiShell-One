@@ -411,7 +411,6 @@ pub fn tray_content(item_count: usize, columns: usize) -> TrayContent {
     }
 }
 
-#[cfg(windows)]
 pub fn plan_taskbar_layers(
     profile: &Profile,
     desktop_id: ms_core::Id,
@@ -470,6 +469,52 @@ pub fn plan_taskbar_layers(
         layers.push(TaskbarLayer { kind, bounds });
     }
     layers
+}
+
+/// Géométrie complète partagée entre le renderer de la taskbar et le preview.
+/// Les ressources natives des icônes restent gérées par la plateforme ; seul leur
+/// nombre est nécessaire pour planifier les emplacements portables.
+pub fn plan_taskbar_visual_geometry(
+    profile: &Profile,
+    desktop_id: ms_core::Id,
+    screen_id: ms_core::Id,
+    layout: TaskbarLayout,
+    icon_count: usize,
+) -> TaskbarVisualGeometry {
+    let layers = plan_taskbar_layers(profile, desktop_id, screen_id, layout);
+    let icon_slots = layers
+        .iter()
+        .find(|layer| matches!(layer.kind, TaskbarLayerKind::PinnedApp))
+        .map(|apps_layer| {
+            let start_x = apps_layer.bounds.x;
+            let right_limit = layers
+                .iter()
+                .filter(|layer| layer.bounds.x > start_x)
+                .map(|layer| layer.bounds.x)
+                .min()
+                .unwrap_or(layout.visual.x + layout.visual.width as i32 - 12);
+            let slot_width = 40i32;
+            let slot_gap = 4i32;
+            let available = (right_limit - start_x).max(0);
+            let max_slots = ((available + slot_gap) / (slot_width + slot_gap)).max(0) as usize;
+            (0..icon_count.min(max_slots))
+                .map(|index| TaskbarIconSlot {
+                    index,
+                    bounds: Rect {
+                        x: start_x + index as i32 * (slot_width + slot_gap),
+                        y: apps_layer.bounds.y,
+                        width: slot_width as u32,
+                        height: apps_layer.bounds.height,
+                    },
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    TaskbarVisualGeometry {
+        layout,
+        layers,
+        icon_slots,
+    }
 }
 
 #[cfg(windows)]
@@ -618,7 +663,6 @@ pub struct AppBarWindowHost {
     previous_rendered: Option<Box<TaskbarVisualState>>,
 }
 
-#[cfg(windows)]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum TaskbarLayerKind {
     Customization,
@@ -629,18 +673,25 @@ pub enum TaskbarLayerKind {
     ControlCenter,
 }
 
-#[cfg(windows)]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TaskbarLayer {
     pub kind: TaskbarLayerKind,
     pub bounds: Rect,
 }
 
-#[cfg(windows)]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TaskbarIconSlot {
     pub index: usize,
     pub bounds: Rect,
+}
+
+/// Géométrie portable consommée à la fois par la taskbar réelle et par le preview.
+/// Elle ne contient aucun handle Win32 ni ressource graphique native.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TaskbarVisualGeometry {
+    pub layout: TaskbarLayout,
+    pub layers: Vec<TaskbarLayer>,
+    pub icon_slots: Vec<TaskbarIconSlot>,
 }
 
 #[cfg(windows)]
@@ -1966,10 +2017,15 @@ fn set_wallpaper(path: &str) -> Result<(), PlatformError> {
 }
 
 #[cfg(windows)]
-pub fn apply_wallpaper_for_monitor(monitor_device_path: &str, path: &str) -> Result<(), PlatformError> {
+pub fn apply_wallpaper_for_monitor(
+    monitor_device_path: &str,
+    path: &str,
+) -> Result<(), PlatformError> {
     use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::System::Com::{
+        CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+    };
     use windows::Win32::UI::Shell::{DesktopWallpaper, IDesktopWallpaper};
-    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_APARTMENTTHREADED};
     use windows::core::PCWSTR;
 
     unsafe {
@@ -1982,9 +2038,13 @@ pub fn apply_wallpaper_for_monitor(monitor_device_path: &str, path: &str) -> Res
         let target = monitor_device_path.to_string();
         let mut monitor_id: Option<windows::core::PWSTR> = None;
 
-        let count = wallpaper.GetMonitorDevicePathCount().map_err(|e| PlatformError::MutationUnsupported(format!("GetMonitorDevicePathCount: {e}")))?;
+        let count = wallpaper.GetMonitorDevicePathCount().map_err(|e| {
+            PlatformError::MutationUnsupported(format!("GetMonitorDevicePathCount: {e}"))
+        })?;
         for i in 0..count {
-            let id = wallpaper.GetMonitorDevicePathAt(i).map_err(|e| PlatformError::MutationUnsupported(format!("GetMonitorDevicePathAt: {e}")))?;
+            let id = wallpaper.GetMonitorDevicePathAt(i).map_err(|e| {
+                PlatformError::MutationUnsupported(format!("GetMonitorDevicePathAt: {e}"))
+            })?;
             let id_str = id.to_string().unwrap_or_default();
             // direct match if caller passed the real device path
             if id_str.eq_ignore_ascii_case(&target) {
@@ -1993,7 +2053,11 @@ pub fn apply_wallpaper_for_monitor(monitor_device_path: &str, path: &str) -> Res
             }
             // match by GDI display name via GetMonitorRECT + EnumDisplayMonitors mapping fallback:
             // try also matching the end of the device path (DISPLAY1 etc)
-            if !target.is_empty() && id_str.to_uppercase().contains(&target.trim_start_matches(r"\\.\").to_uppercase()) {
+            if !target.is_empty()
+                && id_str
+                    .to_uppercase()
+                    .contains(&target.trim_start_matches(r"\\.\").to_uppercase())
+            {
                 monitor_id = Some(id);
                 break;
             }
@@ -2011,7 +2075,11 @@ pub fn apply_wallpaper_for_monitor(monitor_device_path: &str, path: &str) -> Res
         // If we didn't match by name, try matching by monitor index from DISPLAYN
         if monitor_id.is_none() {
             // extract number from \\.\DISPLAYN
-            if let Some(n) = target.to_uppercase().strip_prefix(r"\\.\DISPLAY").and_then(|s| s.parse::<u32>().ok()) {
+            if let Some(n) = target
+                .to_uppercase()
+                .strip_prefix(r"\\.\DISPLAY")
+                .and_then(|s| s.parse::<u32>().ok())
+            {
                 let idx = n.saturating_sub(1);
                 if idx < count {
                     if let Ok(id) = wallpaper.GetMonitorDevicePathAt(idx) {
@@ -2021,17 +2089,31 @@ pub fn apply_wallpaper_for_monitor(monitor_device_path: &str, path: &str) -> Res
             }
         }
 
-        let monitor_id = monitor_id.ok_or_else(|| PlatformError::MutationUnsupported(format!("monitor introuvable pour {monitor_device_path}")))?;
-        let file: Vec<u16> = std::ffi::OsStr::new(path).encode_wide().chain(std::iter::once(0)).collect();
+        let monitor_id = monitor_id.ok_or_else(|| {
+            PlatformError::MutationUnsupported(format!(
+                "monitor introuvable pour {monitor_device_path}"
+            ))
+        })?;
+        let file: Vec<u16> = std::ffi::OsStr::new(path)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
         wallpaper
             .SetWallpaper(PCWSTR(monitor_id.0), PCWSTR(file.as_ptr()))
-            .map_err(|e| PlatformError::MutationUnsupported(format!("SetWallpaper({monitor_device_path}): {e}")))?;
+            .map_err(|e| {
+                PlatformError::MutationUnsupported(format!(
+                    "SetWallpaper({monitor_device_path}): {e}"
+                ))
+            })?;
     }
     Ok(())
 }
 
 #[cfg(not(windows))]
-pub fn apply_wallpaper_for_monitor(_monitor_device_path: &str, _path: &str) -> Result<(), PlatformError> {
+pub fn apply_wallpaper_for_monitor(
+    _monitor_device_path: &str,
+    _path: &str,
+) -> Result<(), PlatformError> {
     Err(PlatformError::UnsupportedHost)
 }
 
@@ -2171,9 +2253,17 @@ fn discover_snapshot() -> Result<Snapshot, PlatformError> {
         let bounds = info.monitorInfo.rcMonitor;
         let work = info.monitorInfo.rcWork;
         let dpi = unsafe { GetDpiForSystem() };
-        let device_len = info.szDevice.iter().position(|c| *c == 0).unwrap_or(info.szDevice.len());
+        let device_len = info
+            .szDevice
+            .iter()
+            .position(|c| *c == 0)
+            .unwrap_or(info.szDevice.len());
         let device_name = String::from_utf16_lossy(&info.szDevice[..device_len]);
-        let device_path = if device_name.is_empty() { format!("monitor://{monitor_number}") } else { device_name };
+        let device_path = if device_name.is_empty() {
+            format!("monitor://{monitor_number}")
+        } else {
+            device_name
+        };
         screens.push(screen_from_geometry(
             monitor_number as u128,
             device_path,
@@ -2367,8 +2457,9 @@ fn discover_snapshot() -> Result<Snapshot, PlatformError> {
 mod tests {
     use super::{
         AppBarEdge, FlyoutContent, FlyoutInteractionEvent, TaskbarLayerKind, VirtualDesktopBackend,
-        WindowsBuild, control_center_content, plan_appbar_reservation, plan_taskbar_layers,
-        plan_taskbar_layout, screen_from_geometry, select_virtual_desktop_backend, tray_content,
+        VirtualDesktopProvider, WindowsBuild, WindowsVirtualDesktopProvider,
+        control_center_content, plan_appbar_reservation, plan_taskbar_layers, plan_taskbar_layout,
+        screen_from_geometry, select_virtual_desktop_backend, tray_content,
         validated_virtual_desktop_status,
     };
     use ms_core::{Id, Profile, SupportStatus, SurfaceConfig, TaskbarStyle, VirtualDesktop};

@@ -8,6 +8,12 @@
 
 use thiserror::Error;
 
+#[cfg(windows)]
+mod d2d;
+
+#[cfg(windows)]
+pub use d2d::{D2dError, D2dPreviewCanvas, D2dRenderMode};
+
 #[derive(Debug, Error)]
 pub enum RendererError {
     #[error("le renderer Settings Windows n'est disponible que sur Windows")]
